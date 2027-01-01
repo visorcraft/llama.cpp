@@ -123,7 +123,7 @@ public:
                  const char *   mmap_dir = nullptr,
         const layer_filter_cb & filter_mmap = nullptr);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache() noexcept override;
 
     // the K/V of layer il are in the file-backed host buffer
     bool layer_in_file(int32_t il) const { return kv_file_layers.count(il) > 0; }
@@ -197,9 +197,27 @@ public:
             llama_seq_id seq_id,
             const llama_memory_hydrated_snapshot & snap) override;
 
-    size_t last_sparse_upload_sync_count()           const { return uploader.last_sync_count(); }
-    size_t last_sparse_upload_async_transfer_count() const { return uploader.last_async_transfer_count(); }
-    size_t last_sparse_upload_sync_transfer_count()  const { return uploader.last_sync_transfer_count(); }
+    size_t   last_sparse_upload_sync_count()               const { return uploader.last_sync_count(); }
+    size_t   last_sparse_upload_async_transfer_count()     const { return uploader.last_async_transfer_count(); }
+    size_t   last_sparse_upload_sync_transfer_count()      const { return uploader.last_sync_transfer_count(); }
+    size_t   last_sparse_upload_direct_pinned_tile_count() const { return uploader.last_direct_pinned_tile_count(); }
+    bool     has_sparse_upload_pinned_ring(uint32_t layer_idx, llama_seq_id seq_id) const;
+    size_t   last_sparse_download_sync_count()             const { return downloader.last_sync_count(); }
+    size_t   last_sparse_download_async_transfer_count()   const { return downloader.last_async_transfer_count(); }
+    size_t   last_sparse_download_sync_transfer_count()    const { return downloader.last_sync_transfer_count(); }
+    size_t   last_sparse_download_max_threads()            const { return downloader.last_flush_max_threads(); }
+    size_t   last_sparse_download_slice_count()            const { return downloader.last_flush_slice_count(); }
+    bool     has_sparse_download_pinned_buf(uint32_t layer_idx, llama_seq_id seq_id) const;
+    size_t   sparse_download_buf_capacity(uint32_t layer_idx, llama_seq_id seq_id) const;
+    uint64_t sparse_inject_validate_calls()                const { return sparse_inject_validate_count.load(std::memory_order_relaxed); }
+    uint64_t sparse_idx_inject_validate_calls()            const { return sparse_idx_inject_validate_count.load(std::memory_order_relaxed); }
+
+    int32_t reserve_sparse_kv_inject_scratch(
+            llama_seq_id seq_id,
+            uint32_t n_tokens,
+            const llama_kv_layer_view * req_layers,
+            uint32_t n_layers,
+            llama_pinned_upload_ring * ext_uploader = nullptr);
 
     // see swa_keep_all
     void set_swa_keep_all(bool value) { swa_keep_all = value; }
@@ -279,8 +297,9 @@ public:
 
     // find a slot of kv cells that can hold the ubatch
     // if cont == true, then the slot must be continuous
+    // if allow_swa_recycle == false, only empty cells are eligible (never recycle SWA-masked occupied cells)
     // return empty slot_info on failure
-    slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
+    slot_info find_slot(const llama_ubatch & ubatch, bool cont, bool allow_swa_recycle = true) const;
 
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
@@ -369,8 +388,8 @@ private:
             bool allow_mrope_1d,
             bool allow_ple_tok_hist,
             slot_info * out_sinfo = nullptr,
-            bool prevalidated = false,
-            llama_pinned_upload_ring * ext_uploader = nullptr);
+            llama_pinned_upload_ring * ext_uploader = nullptr,
+            llama_inject_validation validation = llama_inject_validation::REQUIRED);
     int32_t validate_sparse_extract(
             llama_seq_id seq_id,
             llama_pos pos_start,
@@ -388,7 +407,8 @@ private:
             uint32_t n_tok_hist,
             bool allow_mrope_1d,
             bool allow_ple_tok_hist,
-            std::vector<uint32_t> * out_pos_cells = nullptr) const;
+            std::vector<uint32_t> * out_pos_cells = nullptr,
+            std::vector<llama_memory_byte_range> * out_dst_ranges = nullptr) const;
     int32_t seq_extract_sparse_kv_ex(
             llama_seq_id seq_id,
             llama_pos pos_start,
@@ -410,6 +430,14 @@ private:
             uint32_t exp_idx_dim,
             uint32_t exp_kpool,
             bool * out_all_pooled = nullptr) const;
+    int32_t reserve_sparse_idx_inject_scratch(
+            llama_seq_id seq_id,
+            uint32_t n_tokens,
+            const llama_idx_layer_view * req_layers,
+            uint32_t n_layers,
+            uint32_t exp_idx_dim,
+            uint32_t n_pos_per_embd_parent,
+            llama_pinned_upload_ring * ext_uploader = nullptr);
     int32_t seq_inject_sparse_idx_with_sinfo(
             llama_seq_id seq_id,
             llama_pos pos_offset,
@@ -421,7 +449,8 @@ private:
             uint32_t n_pos_per_embd_parent,
             const llama_token * tok_hist,
             const slot_info & sinfo_in,
-            llama_pinned_upload_ring * ext_uploader = nullptr);
+            llama_pinned_upload_ring * ext_uploader = nullptr,
+            llama_inject_validation validation = llama_inject_validation::REQUIRED);
 
     std::unique_ptr<llama_kv_hydrated_part> capture_hydrated_part(
             llama_seq_id seq_id,
@@ -469,7 +498,9 @@ private:
             uint32_t exp_idx_dim,
             uint32_t exp_kpool,
             llama_pos seq_stale_pos,
-            std::vector<uint32_t> * out_pos_cells = nullptr) const;
+            std::vector<uint32_t> * out_pos_cells = nullptr,
+            std::vector<llama_memory_byte_range> * out_dst_ranges = nullptr) const;
+    void release_device_buffers_for_unconfirmed_dma() noexcept;
     int32_t seq_extract_sparse_idx(
             llama_seq_id seq_id,
             llama_pos pos_start,
@@ -606,8 +637,28 @@ private:
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 
+    struct idx_cell_run {
+        uint32_t cell_from;
+        uint32_t cell_to;
+        uint32_t tok_off;
+    };
+
     mutable llama_pinned_upload_ring uploader;
     mutable llama_pinned_download_ring downloader;
+    mutable std::atomic<uint64_t> sparse_inject_validate_count{0};
+    mutable std::atomic<uint64_t> sparse_idx_inject_validate_count{0};
+    std::vector<idx_cell_run>   kv_inject_runs;
+    std::vector<llama_pos>      kv_inject_pos;
+    std::vector<int32_t>        kv_inject_n_seq_id;
+    std::vector<llama_seq_id *> kv_inject_seq_id;
+    std::vector<llama_token>    kv_inject_tok;
+    std::vector<float>          idx_inject_zero_f32;
+    std::vector<uint8_t>        idx_inject_zero_bytes;
+    std::vector<idx_cell_run>   idx_inject_runs;
+    std::vector<llama_pos>      idx_inject_pos;
+    std::vector<int32_t>        idx_inject_n_seq_id;
+    std::vector<llama_seq_id *> idx_inject_seq_id;
+    std::vector<llama_token>    idx_inject_tok;
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {

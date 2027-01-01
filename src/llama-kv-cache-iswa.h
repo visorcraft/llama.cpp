@@ -48,7 +48,7 @@ public:
         const  layer_reuse_cb & reuse,
         const  layer_share_cb & share);
 
-    ~llama_kv_cache_iswa() = default;
+    ~llama_kv_cache_iswa() noexcept override;
 
     //
     // llama_memory_i
@@ -137,6 +137,13 @@ private:
             bool allow_mrope_1d,
             bool allow_ple_tok_hist) const;
 
+    int32_t reserve_sparse_kv_inject_scratch(
+            llama_seq_id seq_id,
+            uint32_t n_tokens,
+            const llama_kv_layer_view * layers,
+            uint32_t n_layers,
+            llama_pinned_upload_ring * ext_uploader = nullptr);
+
     int32_t seq_inject_sparse_kv_ex(
             llama_seq_id seq_id,
             llama_pos pos_offset,
@@ -147,8 +154,8 @@ private:
             uint32_t n_tok_hist,
             bool allow_mrope_1d,
             bool allow_ple_tok_hist,
-            bool prevalidated = false,
-            llama_pinned_upload_ring * ext_uploader = nullptr);
+            llama_pinned_upload_ring * ext_uploader = nullptr,
+            llama_inject_validation validation = llama_inject_validation::REQUIRED);
 
     bool capture_hydrated_parts(
             llama_seq_id seq_id,
@@ -185,7 +192,9 @@ private:
             llama_token * out_tok_hist,
             uint32_t n_tok_hist,
             bool allow_mrope_1d,
-            bool allow_ple_tok_hist) const;
+            bool allow_ple_tok_hist,
+            std::vector<llama_memory_byte_range> * out_dst_ranges = nullptr) const;
+    void release_device_buffers_for_unconfirmed_dma() noexcept;
 
     int32_t seq_extract_sparse_kv_ex(
             llama_seq_id seq_id,
@@ -208,6 +217,8 @@ private:
 
     mutable llama_pinned_upload_ring uploader;
     mutable llama_pinned_download_ring downloader;
+    std::vector<llama_kv_layer_view> iswa_base_layers;
+    std::vector<llama_kv_layer_view> iswa_swa_layers;
 };
 
 class llama_kv_cache_iswa_context : public llama_memory_context_i {

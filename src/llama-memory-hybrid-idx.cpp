@@ -370,6 +370,33 @@ int32_t llama_memory_hybrid_idx::seq_extract_sparse_kv(
             nullptr, 0, /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true);
 }
 
+int32_t llama_memory_hybrid_idx::validate_mirrored_occupancy(llama_seq_id seq_id) const {
+    if (get_mem_attn()->get_stream(seq_id) != mem_idx->get_stream(seq_id)) {
+        LLAMA_LOG_ERROR("%s: attention/indexer stream mismatch for seq_id=%d (%u != %u)\n",
+                __func__, seq_id, get_mem_attn()->get_stream(seq_id), mem_idx->get_stream(seq_id));
+        return -1;
+    }
+    const auto & attn_cells = get_mem_attn()->get_cells(seq_id);
+    const auto & idx_cells  = mem_idx->get_cells(seq_id);
+    if (attn_cells.size() != idx_cells.size()) {
+        LLAMA_LOG_ERROR("%s: attention/indexer cell count mismatch (%u != %u)\n",
+                __func__, attn_cells.size(), idx_cells.size());
+        return -1;
+    }
+    for (uint32_t c = 0; c < attn_cells.size(); ++c) {
+        const bool attn_free_after_rm = attn_cells.is_empty(c) ||
+                (attn_cells.seq_count(c) == 1 && attn_cells.seq_has(c, seq_id));
+        const bool idx_free_after_rm  = idx_cells.is_empty(c) ||
+                (idx_cells.seq_count(c) == 1 && idx_cells.seq_has(c, seq_id));
+        if (attn_free_after_rm && !idx_free_after_rm) {
+            LLAMA_LOG_ERROR("%s: mirrored cell %u occupancy mismatch between attention and indexer caches\n",
+                    __func__, c);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
         llama_seq_id seq_id,
         llama_pos pos_offset,
@@ -419,6 +446,16 @@ int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
         }
     }
 
+    // Verify mirrored stream and cell occupancy alignment + pre-reserve Phase 2 sub-cache scratch BEFORE any destructive seq_rm().
+    if (validate_mirrored_occupancy(seq_id) != 0) {
+        return -1;
+    }
+    if (get_mem_attn()->reserve_sparse_kv_inject_scratch(seq_id, n_tokens, state->kv_layers, state->n_kv_layers, &uploader) != 0 ||
+        mem_idx->reserve_sparse_idx_inject_scratch(seq_id, n_tokens, state->idx_layers, state->n_idx_layers, hp.indexer_head_size, hp.n_pos_per_embd(), &uploader) != 0 ||
+        get_mem_recr()->reserve_hybrid_inject_scratch(state->recr_layers, state->n_recr_layers) != 0) {
+        return -1;
+    }
+
     // Phase 2: atomic commit with RAII rollback dropping seq_id across all 3 sub-caches on error.
     uploader.reset_batch_stats();
     bool committed = false;
@@ -443,7 +480,7 @@ int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
         const int32_t rc = get_mem_attn()->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
                 state->kv_layers, state->n_kv_layers,
                 state->tok_hist, state->n_tok_hist,
-                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, &sinfo_attn, /*prevalidated=*/true, &uploader);
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, &sinfo_attn, &uploader, llama_inject_validation::PREVALIDATED);
         if (rc != 0) {
             return rc;
         }
@@ -452,14 +489,14 @@ int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
         const int32_t rc = mem_idx->seq_inject_sparse_idx_with_sinfo(seq_id, pos_offset, n_tokens,
                 state->idx_layers, state->n_idx_layers,
                 hp.indexer_head_size, hp.indexer_kpool,
-                hp.n_pos_per_embd(), state->tok_hist, sinfo_attn, &uploader);
+                hp.n_pos_per_embd(), state->tok_hist, sinfo_attn, &uploader, llama_inject_validation::PREVALIDATED);
         if (rc != 0) {
             return rc;
         }
     }
     {
         const int32_t rc = get_mem_recr()->seq_inject_hybrid(seq_id, pos_offset, n_tokens,
-                state->recr_layers, state->n_recr_layers, &uploader);
+                state->recr_layers, state->n_recr_layers, &uploader, llama_inject_validation::PREVALIDATED);
         if (rc != 0) {
             return rc;
         }
@@ -517,19 +554,25 @@ int32_t llama_memory_hybrid_idx::seq_extract_hybrid_state(
 
     const auto & hp = get_hparams();
 
-    // Phase 1: preflight across all requested sub-caches before mutating any caller output buffer.
+    // Phase 1: preflight across all requested sub-caches & cross-component writable output disjointness.
+    std::vector<llama_memory_byte_range> dst_ranges;
+    dst_ranges.reserve(
+            std::min<size_t>(state->n_kv_layers, 256u) * 2u +
+            std::min<size_t>(state->n_recr_layers, 256u) * 3u +
+            std::min<size_t>(state->n_idx_layers, 256u) * 3u +
+            (state->tok_hist ? 1u : 0u));
     if (state->n_kv_layers > 0 || state->tok_hist != nullptr) {
         const int32_t rc = get_mem_attn()->validate_sparse_extract_ex(seq_id, pos_start, n_tokens,
                 state->kv_layers, state->n_kv_layers,
                 state->tok_hist, state->n_tok_hist,
-                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, nullptr);
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, nullptr, &dst_ranges);
         if (rc != 0) {
             return rc;
         }
     }
     if (state->n_recr_layers > 0) {
         const int32_t rc = get_mem_recr()->validate_hybrid_extract(seq_id, pos_start, n_tokens,
-                state->recr_layers, state->n_recr_layers, nullptr);
+                state->recr_layers, state->n_recr_layers, nullptr, &dst_ranges);
         if (rc != 0) {
             return rc;
         }
@@ -537,10 +580,14 @@ int32_t llama_memory_hybrid_idx::seq_extract_hybrid_state(
     if (state->n_idx_layers > 0) {
         const int32_t rc = mem_idx->validate_sparse_idx_extract(seq_id, pos_start, n_tokens,
                 state->idx_layers, state->n_idx_layers,
-                hp.indexer_head_size, hp.indexer_kpool, mem_idx_stale[seq_id], nullptr);
+                hp.indexer_head_size, hp.indexer_kpool, mem_idx_stale[seq_id], nullptr, &dst_ranges);
         if (rc != 0) {
             return rc;
         }
+    }
+    if (!llama_memory_ranges_pairwise_disjoint(dst_ranges)) {
+        LLAMA_LOG_ERROR("%s: overlapping caller output buffers across hybrid_idx components are unsupported\n", __func__);
+        return -1;
     }
 
     // Phase 2: extract requested buffers through a shared pinned download ring with a single synchronize.
@@ -548,7 +595,11 @@ int32_t llama_memory_hybrid_idx::seq_extract_hybrid_state(
     if (state->n_kv_layers > 0 && get_mem_attn()->get_n_layers() > 0) {
         const auto & kv_l0 = get_mem_attn()->layers[0];
         if (!kv_l0.k_stream.empty() && kv_l0.k_stream[0]) {
-            downloader.reserve_for_tensor(kv_l0.k_stream[0], llama_pinned_download_ring::MAX_BUF_BYTES);
+            bool reserve_cb_err = false;
+            downloader.reserve_for_tensor(kv_l0.k_stream[0], llama_pinned_download_ring::MAX_BUF_BYTES, &reserve_cb_err);
+            if (reserve_cb_err) {
+                return -1;
+            }
         }
     }
     bool committed = false;
@@ -658,6 +709,9 @@ int32_t llama_memory_hybrid_idx::restore_hydrated_snapshot(
         if (rc != 0) {
             return rc;
         }
+    }
+    if (validate_mirrored_occupancy(seq_id) != 0) {
+        return -1;
     }
 
     uploader.reset_batch_stats();
@@ -779,7 +833,16 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
 
 }
 
-llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
+llama_memory_hybrid_idx::~llama_memory_hybrid_idx() noexcept {
+    // Drain base shared DMA rings before destroying derived mem_idx tensor buffers.
+    uploader.abort_and_sync();
+    downloader.abort_and_sync();
+    if (uploader.has_unconfirmed_dma() || downloader.has_unconfirmed_dma()) {
+        if (mem_idx) {
+            mem_idx->release_device_buffers_for_unconfirmed_dma();
+        }
+    }
+}
 
 const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_get() const {
     GGML_ASSERT(kpool_lay != nullptr);

@@ -3,6 +3,7 @@
 #include "speculative.h"
 #include "llama-kv-cache.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-model.h"
 #include "hash/hash.h"
 #include "ggml.h"
@@ -36,6 +37,52 @@ namespace {
 
 static int g_failures = 0;
 
+struct scoped_env_var {
+    std::string name;
+    bool        had_orig = false;
+    std::string orig_val;
+
+    explicit scoped_env_var(const char * var_name) : name(var_name) {
+        const char * cur = std::getenv(name.c_str());
+        if (cur != nullptr) {
+            had_orig = true;
+            orig_val = cur;
+        }
+        unset();
+    }
+
+    scoped_env_var(const scoped_env_var &) = delete;
+    scoped_env_var & operator=(const scoped_env_var &) = delete;
+
+    void set(const char * value) const {
+#if defined(_WIN32)
+        (void) _putenv_s(name.c_str(), value ? value : "");
+#else
+        if (value != nullptr) {
+            (void) ::setenv(name.c_str(), value, 1);
+        } else {
+            (void) ::unsetenv(name.c_str());
+        }
+#endif
+    }
+
+    void unset() const {
+#if defined(_WIN32)
+        (void) _putenv_s(name.c_str(), "");
+#else
+        (void) ::unsetenv(name.c_str());
+#endif
+    }
+
+    ~scoped_env_var() {
+        if (had_orig) {
+            set(orig_val.c_str());
+        } else {
+            unset();
+        }
+    }
+};
+
 #define CHECK(cond, msg)                                                                   \
     do {                                                                                   \
         if (!(cond)) {                                                                     \
@@ -53,13 +100,19 @@ static std::vector<uint8_t> read_file_bytes(const std::string & path) {
     return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
-static bool write_file_bytes(const std::string & path, const std::vector<uint8_t> & data) {
+static bool write_file_bytes(const std::string & path, const uint8_t * data, size_t len) {
     std::ofstream f(path, std::ios::binary);
     if (!f) {
         return false;
     }
-    f.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+    if (len > 0u) {
+        f.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(len));
+    }
     return f.good();
+}
+
+static bool write_file_bytes(const std::string & path, const std::vector<uint8_t> & data) {
+    return write_file_bytes(path, data.data(), data.size());
 }
 
 static void push_u16_le(std::vector<uint8_t> & out, uint16_t v) {
@@ -692,6 +745,7 @@ static int capture_from_model(
     llama_batch_ext_free(batch);
 
     // Extract canonical page (Bolt MKKV v2, Cascade 3 CHSP v1/v2, or Qwen4 MHSP v1/v2)
+    // directly into an uninitialized mongrelkv_byte_buf (zero wire zero-fill).
     const uint32_t n_tokens = static_cast<uint32_t>(tokens.size());
     const float * nextn_ptr = want_nextn ? llama_get_embeddings_nextn_ith(ctx, -1) : nullptr;
     if (want_nextn && nextn_ptr == nullptr) {
@@ -702,7 +756,7 @@ static int capture_from_model(
         return 1;
     }
     const size_t nextn_elems = nextn_ptr ? static_cast<size_t>(nextn_dim) : 0u;
-    std::vector<uint8_t> blob;
+    mongrelkv_byte_buf blob;
     mongrelkv_page_summary summary;
     std::string err;
     if (!mongrelkv_extract_from_context(
@@ -713,7 +767,7 @@ static int capture_from_model(
         llama_backend_free();
         return 1;
     }
-    if (!write_file_bytes(out_path, blob)) {
+    if (!write_file_bytes(out_path, blob.data(), blob.size())) {
         std::fprintf(stderr, "failed to write %s\n", out_path.c_str());
         llama_free(ctx);
         llama_model_free(model);
@@ -762,10 +816,10 @@ static void test_model_compat_and_slot_sched_offset() {
         CHECK(budget.cur_bytes() == 0u, "all leases released -> 0 bytes");
     }
 
-    // mongrelkv_encode_v2 upfront > 256 MiB rejection without encoding + clears out_blob on error
+    // mongrelkv_encode_v2 upfront oversize wire rejection without encoding + clears out_blob on error
     {
         float dummy = 0.0f;
-        // 4 layers * 2 * (n_tokens=400000 * 1 * 512 * 2 B BF16) >> 256 MiB
+        // 4 layers * 2 * (n_tokens=600000 * 1 * 512 * 2 B BF16) = 4.58 GiB >> 3 GiB hard wire ceiling
         std::vector<mongrelkv_layer_encode_input> huge = {
             {5,  512, MONGRELKV_QUANT_BF16, &dummy, &dummy},
             {11, 512, MONGRELKV_QUANT_BF16, &dummy, &dummy},
@@ -774,16 +828,30 @@ static void test_model_compat_and_slot_sched_offset() {
         };
         std::vector<uint8_t> out = { 1, 2, 3 };
         std::string err;
-        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, 1, 400000u, huge, out, err), "oversized encode must fail upfront");
+        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, 1, 600000u, huge, out, err), "oversized encode must fail upfront");
         CHECK(out.empty(), "out_blob must be cleared on encode error");
     }
 
-    // mongrelkv_parse(), mongrelkv_encode_v2(), and mongrelkv_page_store::put() enforce unified 256 MiB MONGRELKV_MAX_DECODED_BYTES ceiling (400) directly AND fast-reject 507 on full store!
+    // mongrelkv_parse(), mongrelkv_encode_v2(), and mongrelkv_page_store::put() enforce unified decoded ceiling (400) directly AND fast-reject 507 on full store!
     {
-        CHECK(MONGRELKV_MAX_DECODED_BYTES == 256u * 1024u * 1024u,
-              "MONGRELKV_MAX_DECODED_BYTES must match normative 256 MiB ceiling");
+        struct limit_reset_guard {
+            ~limit_reset_guard() {
+                mongrelkv_set_limits_override(0u, 0u);
+            }
+        } lim_guard;
 
-        // Build a synthetic int4_g32 blob whose wire size (~42 MB) < 256 MiB while decoded FP32 K+V (4 * 2 * 17000 * 1 * 512 * 4B = 278.5 MB) > 256 MiB!
+        constexpr size_t k_exp_max_blob =
+                sizeof(size_t) >= 8 ? static_cast<size_t>(1024ULL * 1024ULL * 1024ULL)
+                                    : (256u * 1024u * 1024u);
+        constexpr size_t k_exp_max_decoded =
+                sizeof(size_t) >= 8 ? static_cast<size_t>(4096ULL * 1024ULL * 1024ULL)
+                                    : (256u * 1024u * 1024u);
+        CHECK(MONGRELKV_MAX_BLOB_BYTES == k_exp_max_blob,
+              "MONGRELKV_MAX_BLOB_BYTES must match default 1 GiB (64-bit) / 256 MiB (32-bit) ceiling");
+        CHECK(MONGRELKV_MAX_DECODED_BYTES == k_exp_max_decoded,
+              "MONGRELKV_MAX_DECODED_BYTES must match default 4 GiB (64-bit) / 256 MiB (32-bit) ceiling");
+
+        // Build a synthetic int4_g32 blob whose wire size (~39.9 MiB) < 256 MiB while decoded FP32 K+V (4 * 2 * 17000 * 1 * 512 * 4 B = 278,528,000 B = 265.625 MiB) > 256 MiB and < 4 GiB.
         const uint32_t nt = 17000u;
         const uint16_t nh = 1u;
         const uint16_t hd = 512u;
@@ -817,12 +885,83 @@ static void test_model_compat_and_slot_sched_offset() {
             push_u32((uint32_t) scales_len);
             dec_ovf.insert(dec_ovf.end(), 2u * data_len + 2u * scales_len, 0u);
         }
+
         mongrelkv_parsed parsed_ovf;
         std::string err;
-        CHECK(!mongrelkv_parse(dec_ovf.data(), dec_ovf.size(), parsed_ovf, err),
-              "mongrelkv_parse must reject decoded_bytes > 256 MiB directly");
+        // 1. On 64-bit under default 1 GiB / 4 GiB limits, the 265.625 MiB decoded blob parses cleanly,
+        //    while a > 4 GiB decoded payload (wire < 1 GiB) is rejected upfront across encode, parse, and put().
+        if (sizeof(size_t) >= 8) {
+            mongrelkv_set_limits_override(MONGRELKV_MAX_BLOB_BYTES, MONGRELKV_MAX_DECODED_BYTES);
+            CHECK(mongrelkv_parse(dec_ovf.data(), dec_ovf.size(), parsed_ovf, err),
+                  "265.625 MiB decoded blob must parse cleanly under default 4 GiB decoded cap");
 
-        // mongrelkv_encode_v2 must also fail upfront when decoded FP32 > 256 MiB even if wire < 256 MiB
+            float dummy4g = 0.0f;
+            // 4 layers * 2 * (270000 * 1 * 512 * 4 B) = 4,423,680,000 B (4.12 GiB) > 4 GiB decoded, while INT4_G32 wire (~593.3 MiB) < 1 GiB.
+            const uint32_t nt_4g = 270000u;
+            std::vector<mongrelkv_layer_encode_input> dec_enc_4g = {
+                {5,  hd, MONGRELKV_QUANT_INT4_G32, &dummy4g, &dummy4g},
+                {11, hd, MONGRELKV_QUANT_INT4_G32, &dummy4g, &dummy4g},
+                {17, hd, MONGRELKV_QUANT_INT4_G32, &dummy4g, &dummy4g},
+                {23, hd, MONGRELKV_QUANT_INT4_G32, &dummy4g, &dummy4g},
+            };
+            std::vector<uint8_t> enc_out_4g;
+            CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, nh, nt_4g, dec_enc_4g, enc_out_4g, err),
+                  "mongrelkv_encode_v2 must reject decoded_bytes > 4 GiB upfront even when wire < 1 GiB");
+            CHECK(err.find("decoded memory budget") != std::string::npos,
+                  "encode > 4 GiB decoded error must report decoded memory budget");
+
+            // Header + layer-0 descriptor declaring layer-0 decoded = 270000 * 4 * 512 * 8 B = 4,423,680,000 B (4.12 GiB) > 4 GiB (44 bytes, zero huge alloc).
+            const uint16_t nh_4g = 4u;
+            const uint32_t l0_data = static_cast<uint32_t>(static_cast<size_t>(nt_4g) * nh_4g * hd / 2u);
+            const uint32_t l0_sc   = static_cast<uint32_t>((static_cast<size_t>(nt_4g) * nh_4g * hd / 32u) * 2u);
+            std::vector<uint8_t> hdr_4g;
+            hdr_4g.reserve(MONGRELKV_HEADER_BYTES + MONGRELKV_V2_DESC_BYTES);
+            const uint8_t h4[20] = {
+                'M','K','K','V', 2,0, MONGRELKV_SCOPE_FA_5_11_17_23, 0xFF, 0,0,
+                (uint8_t)(nh_4g & 0xFF), (uint8_t)(nh_4g >> 8),
+                (uint8_t)(nt_4g & 0xFF), (uint8_t)((nt_4g >> 8) & 0xFF), (uint8_t)((nt_4g >> 16) & 0xFF), (uint8_t)((nt_4g >> 24) & 0xFF),
+                4,0, 0,0
+            };
+            hdr_4g.insert(hdr_4g.end(), h4, h4 + 20);
+            auto push4_u16 = [&](uint16_t v) { hdr_4g.push_back((uint8_t)(v & 0xFF)); hdr_4g.push_back((uint8_t)(v >> 8)); };
+            auto push4_u32 = [&](uint32_t v) {
+                hdr_4g.push_back((uint8_t)(v & 0xFF)); hdr_4g.push_back((uint8_t)((v >> 8) & 0xFF));
+                hdr_4g.push_back((uint8_t)((v >> 16) & 0xFF)); hdr_4g.push_back((uint8_t)((v >> 24) & 0xFF));
+            };
+            push4_u16(5u);
+            push4_u16(hd);
+            hdr_4g.push_back(MONGRELKV_QUANT_INT4_G32);
+            hdr_4g.push_back(32u);
+            hdr_4g.push_back(0u);
+            hdr_4g.push_back(0u);
+            push4_u32(l0_data);
+            push4_u32(l0_data);
+            push4_u32(l0_sc);
+            push4_u32(l0_sc);
+
+            err.clear();
+            CHECK(!mongrelkv_parse(hdr_4g.data(), hdr_4g.size(), parsed_ovf, err),
+                  "mongrelkv_parse must reject decoded_bytes > 4 GiB under default cap");
+            CHECK(err.find("decoded memory budget") != std::string::npos,
+                  "parse > 4 GiB decoded error must report decoded memory budget");
+
+            mongrelkv_page_store store_4g(MONGRELKV_DEFAULT_CACHE_BYTES, 4u);
+            std::shared_ptr<const mongrelkv_stored_page> out_p4g;
+            err.clear();
+            const int rc4g = store_4g.put("t1", "ovf_dec_4g", std::move(hdr_4g), out_p4g, err);
+            CHECK(rc4g == 400 && err.find("decoded memory budget") != std::string::npos,
+                  "put() must reject decoded_bytes > 4 GiB with 400");
+            CHECK(store_4g.entry_count() == 0u, "rejected > 4 GiB decoded blob must not enter store");
+        }
+
+        // 2. Under explicit 256 MiB / 256 MiB ceiling, the complete 39.9 MiB wire / 265.625 MiB decoded blob
+        //    must fail closed across mongrelkv_parse, mongrelkv_encode_v2, and mongrelkv_page_store::put().
+        mongrelkv_set_limits_override(256u * 1024u * 1024u, 256u * 1024u * 1024u);
+        err.clear();
+        CHECK(!mongrelkv_parse(dec_ovf.data(), dec_ovf.size(), parsed_ovf, err),
+              "mongrelkv_parse must reject decoded_bytes > active 256 MiB cap directly");
+
+        // mongrelkv_encode_v2 must also fail upfront when decoded FP32 > active cap even if wire < active cap
         float dummy = 0.0f;
         std::vector<mongrelkv_layer_encode_input> dec_enc = {
             {5,  hd, MONGRELKV_QUANT_INT4_G32, &dummy, &dummy},
@@ -832,12 +971,12 @@ static void test_model_compat_and_slot_sched_offset() {
         };
         std::vector<uint8_t> enc_out;
         CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, nh, nt, dec_enc, enc_out, err),
-              "mongrelkv_encode_v2 must reject decoded_bytes > 256 MiB upfront");
+              "mongrelkv_encode_v2 must reject decoded_bytes > active 256 MiB cap upfront");
 
         mongrelkv_page_store store(MONGRELKV_DEFAULT_CACHE_BYTES, 4u);
         std::shared_ptr<const mongrelkv_stored_page> out_p;
         const int rc = store.put("t1", "ovf_dec", std::move(dec_ovf), out_p, err);
-        CHECK(rc == 400, "put() must reject decoded_bytes > MONGRELKV_MAX_DECODED_BYTES with 400");
+        CHECK(rc == 400, "put() must reject decoded_bytes > active decoded cap with 400");
         CHECK(store.entry_count() == 0u, "rejected decoded-oversize blob must not enter store");
     }
     {
@@ -2320,10 +2459,14 @@ static void test_generic_global_scope_8_and_negatives() {
           "MONGRELKV_SCOPE_GENERIC_MLA must have has_local == false");
     CHECK(mongrelkv_scope_has_local(10u),
           "unknown scope_id 10 must fail closed with has_local == true");
-    CHECK(MONGRELKV_MAX_BLOB_BYTES == 256u * 1024u * 1024u,
-          "MONGRELKV_MAX_BLOB_BYTES must remain normative 256 MiB");
-    CHECK(MONGRELKV_MAX_DECODED_BYTES == 256u * 1024u * 1024u,
-          "MONGRELKV_MAX_DECODED_BYTES must remain normative 256 MiB");
+    CHECK(MONGRELKV_MAX_BLOB_BYTES ==
+              (sizeof(size_t) >= 8 ? static_cast<size_t>(1024ULL * 1024ULL * 1024ULL)
+                                   : static_cast<size_t>(256u * 1024u * 1024u)),
+          "MONGRELKV_MAX_BLOB_BYTES must be 1 GiB on 64-bit (256 MiB on 32-bit)");
+    CHECK(MONGRELKV_MAX_DECODED_BYTES ==
+              (sizeof(size_t) >= 8 ? static_cast<size_t>(4096ULL * 1024ULL * 1024ULL)
+                                   : static_cast<size_t>(256u * 1024u * 1024u)),
+          "MONGRELKV_MAX_DECODED_BYTES must be 4 GiB on 64-bit (256 MiB on 32-bit)");
 
     // 1. Positive v2 roundtrips for Gemma 4 30L (26B-A4B), Gemma 4 60L (31B), Gemma 4 E2B, and pure-GQA 48L (Hy-MT3).
     struct generic_case {
@@ -3404,12 +3547,417 @@ static void test_configurable_long_context_limits() {
         }
     } guard;
 
-    mongrelkv_set_limits_override(0u, 0u);
-    CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_MAX_BLOB_BYTES, "default wire cap is 256 MiB");
-    CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_MAX_DECODED_BYTES, "default decoded cap is 256 MiB");
-    CHECK(mongrelkv_http_payload_max_bytes() >= MONGRELKV_MAX_BLOB_BYTES, "HTTP payload cap covers default blob cap");
+    // Isolate this test from ambient MongrelKV limit env vars and restore them on exit.
+    scoped_env_var env_long_ctx("LLAMA_MONGRELKV_LONG_CONTEXT");
+    scoped_env_var env_llama_blob("LLAMA_MONGRELKV_MAX_BLOB_BYTES");
+    scoped_env_var env_fb_blob("MONGRELKV_MAX_BLOB_BYTES");
+    scoped_env_var env_llama_dec("LLAMA_MONGRELKV_MAX_DECODED_BYTES");
+    scoped_env_var env_fb_dec("MONGRELKV_MAX_DECODED_BYTES");
+    scoped_env_var env_http_cap("LLAMA_MONGRELKV_HTTP_MAX_PAYLOAD_BYTES");
 
-    // Synthetic INT4_G32 scope=9 MLA blob: 27L x 1H x 576D x 5248T gives ~311.35 MiB decoded (> 256 MiB) and ~45.9 MiB wire (< 256 MiB).
+    mongrelkv_set_limits_override(0u, 0u);
+    CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_MAX_BLOB_BYTES, "default wire cap is 1 GiB (64-bit) / 256 MiB (32-bit)");
+    CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_MAX_DECODED_BYTES, "default decoded cap is 4 GiB (64-bit) / 256 MiB (32-bit)");
+    CHECK(mongrelkv_http_payload_max_bytes() >= MONGRELKV_MAX_BLOB_BYTES, "HTTP payload cap covers default blob cap");
+    CHECK(mongrelkv_http_payload_max_bytes() >= mongrelkv_max_base64_len(), "HTTP payload cap covers default base64 blob cap");
+    if (sizeof(size_t) >= 8) {
+        CHECK(mongrelkv_max_base64_len() == static_cast<size_t>(1431655768ULL),
+              "exact Base64 length ceiling for 1 GiB default blob must be 1,431,655,768");
+    }
+
+    // 1. Pure parser unit tests for primary > fallback > default precedence & fail-closed validation.
+    {
+        constexpr size_t k_def32 = 128u * 1024u * 1024u;
+        constexpr size_t k_cap32 = 256u * 1024u * 1024u;
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, nullptr, k_def32, k_cap32) == k_def32,
+              "null/null -> default");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("", "", k_def32, k_cap32) == k_def32,
+              "empty/empty -> default");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, "1", k_def32, k_cap32) == 1u,
+              "null/1 -> minimum positive 1 byte");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("1", "67108864", k_def32, k_cap32) == 1u,
+              "primary 1 byte wins");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, "67108864", k_def32, k_cap32) == 67108864u,
+              "null/valid -> fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("", "67108864", k_def32, k_cap32) == 67108864u,
+              "empty/valid -> fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("33554432", "67108864", k_def32, k_cap32) == 33554432u,
+              "valid/valid -> primary wins");
+        // Invalid non-empty primary must fail safe to default, NEVER falling through to fallback!
+        CHECK(mongrelkv_parse_limit_env_with_fallback("abc", "67108864", k_def32, k_cap32) == k_def32,
+              "non-numeric primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("0", "67108864", k_def32, k_cap32) == k_def32,
+              "zero primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("-1", "67108864", k_def32, k_cap32) == k_def32,
+              "negative primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("+123", "67108864", k_def32, k_cap32) == k_def32,
+              "leading plus primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(" 67108864", "67108864", k_def32, k_cap32) == k_def32,
+              "leading whitespace primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("67108864 ", "67108864", k_def32, k_cap32) == k_def32,
+              "trailing whitespace primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("64MB", "67108864", k_def32, k_cap32) == k_def32,
+              "suffixed primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("18446744073709551615", "67108864", k_def32, k_cap32) == k_cap32,
+              "UINT64_MAX valid decimal clamps to hard_max");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("18446744073709551616", "67108864", k_def32, k_cap32) == k_def32,
+              "UINT64_MAX+1 overflow primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("99999999999999999999999", "67108864", k_def32, k_cap32) == k_def32,
+              "uint64-overflow primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, "bad", k_def32, k_cap32) == k_def32,
+              "invalid fallback -> default");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, "+123", k_def32, k_cap32) == k_def32,
+              "leading plus fallback -> default");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, "67108864 ", k_def32, k_cap32) == k_def32,
+              "trailing whitespace fallback -> default");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("999999999999999", "67108864", k_def32, k_cap32) == k_cap32,
+              "oversized valid primary clamps to hard_max");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, "999999999999999", k_def32, k_cap32) == k_cap32,
+              "oversized valid fallback clamps to hard_max");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, nullptr, k_cap32 + 1024u, k_cap32) == k_cap32,
+              "default > hard_max clamps to hard_max");
+    }
+
+    // 2. End-to-end env var precedence: programmatic override > LLAMA_MONGRELKV_MAX_* > MONGRELKV_MAX_* > LLAMA_MONGRELKV_LONG_CONTEXT=1 > default.
+    {
+        // LLAMA_MONGRELKV_LONG_CONTEXT=1 alone -> 3 GiB / 8 GiB on 64-bit
+        env_long_ctx.set("1");
+        CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES,
+              "LLAMA_MONGRELKV_LONG_CONTEXT=1 activates 3 GiB blob cap");
+        CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_LONG_CONTEXT_MAX_DECODED_BYTES,
+              "LLAMA_MONGRELKV_LONG_CONTEXT=1 activates 8 GiB decoded cap");
+        if (sizeof(size_t) >= 8) {
+            CHECK(mongrelkv_max_base64_len() == static_cast<size_t>(4294967296ULL),
+                  "exact Base64 ceiling for 3 GiB long-context blob must be 4,294,967,296 (no 32-bit truncation)");
+        }
+        env_long_ctx.unset();
+
+        // Fallback env vars MONGRELKV_MAX_BLOB_BYTES / MONGRELKV_MAX_DECODED_BYTES active when LLAMA_MONGRELKV_MAX_* unset
+        env_fb_blob.set("536870912");   // 512 MiB
+        env_fb_dec.set("2147483648");   // 2 GiB
+        const size_t exp_fb_blob = std::min<size_t>(static_cast<size_t>(536870912ULL), MONGRELKV_HARD_MAX_BLOB_BYTES);
+        const size_t exp_fb_dec  = std::min<size_t>(static_cast<size_t>(2147483648ULL), MONGRELKV_HARD_MAX_DECODED_BYTES);
+        CHECK(mongrelkv_max_blob_bytes() == exp_fb_blob,
+              "MONGRELKV_MAX_BLOB_BYTES fallback applies when LLAMA_MONGRELKV_MAX_BLOB_BYTES is unset");
+        CHECK(mongrelkv_max_decoded_bytes() == exp_fb_dec,
+              "MONGRELKV_MAX_DECODED_BYTES fallback applies when LLAMA_MONGRELKV_MAX_DECODED_BYTES is unset");
+
+        // Empty primary falls back to MONGRELKV_MAX_*
+        env_llama_blob.set("");
+        env_llama_dec.set("");
+        CHECK(mongrelkv_max_blob_bytes() == exp_fb_blob,
+              "empty LLAMA_MONGRELKV_MAX_BLOB_BYTES falls back to MONGRELKV_MAX_BLOB_BYTES");
+        CHECK(mongrelkv_max_decoded_bytes() == exp_fb_dec,
+              "empty LLAMA_MONGRELKV_MAX_DECODED_BYTES falls back to MONGRELKV_MAX_DECODED_BYTES");
+
+        // Primary LLAMA_MONGRELKV_MAX_* takes highest precedence over MONGRELKV_MAX_*
+        env_llama_blob.set("268435456"); // 256 MiB
+        env_llama_dec.set("1073741824"); // 1 GiB
+        const size_t exp_pri_blob = std::min<size_t>(static_cast<size_t>(268435456ULL), MONGRELKV_HARD_MAX_BLOB_BYTES);
+        const size_t exp_pri_dec  = std::min<size_t>(static_cast<size_t>(1073741824ULL), MONGRELKV_HARD_MAX_DECODED_BYTES);
+        CHECK(mongrelkv_max_blob_bytes() == exp_pri_blob,
+              "LLAMA_MONGRELKV_MAX_BLOB_BYTES overrides MONGRELKV_MAX_BLOB_BYTES");
+        CHECK(mongrelkv_max_decoded_bytes() == exp_pri_dec,
+              "LLAMA_MONGRELKV_MAX_DECODED_BYTES overrides MONGRELKV_MAX_DECODED_BYTES");
+
+        // Programmatic override beats LLAMA_MONGRELKV_MAX_*, MONGRELKV_MAX_*, and LLAMA_MONGRELKV_LONG_CONTEXT=1
+        env_long_ctx.set("1");
+        mongrelkv_set_limits_override(64u * 1024u * 1024u, 128u * 1024u * 1024u);
+        CHECK(mongrelkv_max_blob_bytes() == 64u * 1024u * 1024u,
+              "programmatic blob override takes precedence over env vars and LONG_CONTEXT");
+        CHECK(mongrelkv_max_decoded_bytes() == 128u * 1024u * 1024u,
+              "programmatic decoded override takes precedence over env vars and LONG_CONTEXT");
+        mongrelkv_set_limits_override(0u, 0u);
+        env_long_ctx.unset();
+
+        // Invalid primary fails safe to base (default or long-context), NEVER falling through to MONGRELKV_MAX_*
+        env_llama_blob.set("invalid");
+        env_llama_dec.set("0");
+        CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_MAX_BLOB_BYTES,
+              "invalid LLAMA_MONGRELKV_MAX_BLOB_BYTES fails safe to default, not fallback");
+        CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_MAX_DECODED_BYTES,
+              "zero LLAMA_MONGRELKV_MAX_DECODED_BYTES fails safe to default, not fallback");
+        env_long_ctx.set("1");
+        CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES,
+              "invalid LLAMA_MONGRELKV_MAX_BLOB_BYTES with LONG_CONTEXT=1 fails safe to long-context base");
+        CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_LONG_CONTEXT_MAX_DECODED_BYTES,
+              "zero LLAMA_MONGRELKV_MAX_DECODED_BYTES with LONG_CONTEXT=1 fails safe to long-context base");
+
+        // Oversized fallback clamps to hard ceilings + HTTP payload scales with fallback blob limit
+        env_long_ctx.unset();
+        env_llama_blob.unset();
+        env_llama_dec.unset();
+        env_fb_blob.set("2147483648"); // 2 GiB
+        if (sizeof(size_t) >= 8) {
+            CHECK(mongrelkv_max_blob_bytes() == static_cast<size_t>(2147483648ULL),
+                  "MONGRELKV_MAX_BLOB_BYTES=2 GiB active on 64-bit");
+            CHECK(mongrelkv_http_payload_max_bytes() >= mongrelkv_max_base64_len(),
+                  "HTTP payload cap scales automatically with MONGRELKV_MAX_BLOB_BYTES");
+        }
+        env_fb_blob.set("999999999999999");
+        env_fb_dec.set("999999999999999");
+        CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_HARD_MAX_BLOB_BYTES,
+              "oversized MONGRELKV_MAX_BLOB_BYTES clamps to hard cap");
+        CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_HARD_MAX_DECODED_BYTES,
+              "oversized MONGRELKV_MAX_DECODED_BYTES clamps to hard cap");
+
+        env_fb_blob.unset();
+        env_fb_dec.unset();
+    }
+
+    // 3. Zero-copy HTTP upload helpers: mongrelkv_byte_buf(std::string&&), base64 upper bound,
+    //    resizable inline budget lease, and view-based pre-copy binary page verification.
+    {
+        // 3a. mongrelkv_byte_buf zero-copy adoption of std::string (heap-allocated > SSO threshold)
+        std::string s(128u, '\x5A');
+        const uint8_t * orig_ptr = reinterpret_cast<const uint8_t *>(s.data());
+        mongrelkv_byte_buf sbuf(std::move(s));
+        CHECK(sbuf.size() == 128u && sbuf.data() == orig_ptr,
+              "mongrelkv_byte_buf(std::string&&) must adopt buffer zero-copy");
+        mongrelkv_byte_buf smoved(std::move(sbuf));
+        CHECK(sbuf.empty() && smoved.size() == 128u && smoved.data() == orig_ptr,
+              "mongrelkv_byte_buf move preserves std::string buffer zero-copy");
+        mongrelkv_byte_buf scopy(smoved);
+        CHECK(scopy.size() == 128u && scopy.data() != orig_ptr &&
+              std::memcmp(scopy.data(), orig_ptr, 128u) == 0,
+              "mongrelkv_byte_buf copy creates independent deep copy");
+        smoved.clear();
+        CHECK(smoved.empty() && smoved.data() == nullptr && smoved.size() == 0u,
+              "mongrelkv_byte_buf::clear resets adopted std::string");
+
+        // 3b. Base64 decoded upper bound exactness & 1 GiB boundary
+        CHECK(mongrelkv_estimate_base64_decoded_upper_bound("", 0u) == 0u, "empty b64 -> 0");
+        CHECK(mongrelkv_estimate_base64_decoded_upper_bound("AA==", 4u) == 1u, "AA== -> 1");
+        CHECK(mongrelkv_estimate_base64_decoded_upper_bound("AAA=", 4u) == 2u, "AAA= -> 2");
+        CHECK(mongrelkv_estimate_base64_decoded_upper_bound("AAAA", 4u) == 3u, "AAAA -> 3");
+        CHECK(mongrelkv_estimate_base64_decoded_upper_bound("AAAA\nAA=", 8u) == 5u, "whitespace b64 upper bound >= actual 4");
+        // Verify exact 1 GiB canonical base64 length (1,431,655,768 ending in "==") computes exact 1 GiB (not +2).
+        const char eq2[4] = { 'A', 'A', '=', '=' };
+        CHECK(mongrelkv_estimate_base64_decoded_upper_bound(eq2, 4u) == 1u, "4-char == exact");
+        if (sizeof(size_t) >= 8) {
+            constexpr size_t k_1g_b64 = static_cast<size_t>(1431655768ULL);
+            constexpr size_t k_1g     = static_cast<size_t>(1024ULL * 1024ULL * 1024ULL);
+            // Check formula directly on a small 8-byte buffer with "==" + large non-multiple / exact ceiling
+            CHECK((k_1g_b64 / 4u) * 3u - 2u == k_1g, "1 GiB base64 == formula exact");
+        }
+
+        // 3c. Resizable inline budget lease (pre-decode acquire -> shrink_to -> RAII release)
+        mongrelkv_inline_budget budget(1000u);
+        std::shared_ptr<mongrelkv_inline_budget::lease_handle> h1, h2;
+        CHECK(budget.try_acquire_resizable(700u, h1) && budget.cur_bytes() == 700u, "acquire 700");
+        CHECK(!budget.try_acquire_resizable(400u, h2) && budget.cur_bytes() == 700u, "over-budget rejected before decode");
+        h1->shrink_to(500u);
+        CHECK(budget.cur_bytes() == 500u, "shrink_to releases excess 200 bytes atomically");
+        h1->shrink_to(600u); // growing ignored
+        CHECK(budget.cur_bytes() == 500u, "shrink_to with larger value is a no-op");
+        CHECK(budget.try_acquire_resizable(400u, h2) && budget.cur_bytes() == 900u, "second acquire fits after shrink");
+        h1.reset();
+        CHECK(budget.cur_bytes() == 400u, "RAII release of shrunk lease restores exact 500 bytes");
+        h2.reset();
+        CHECK(budget.cur_bytes() == 0u, "all leases released -> 0");
+
+        // 3d. mongrelkv_prepare_verified_page_from_view: zero-copy reject (400/409/507) & idempotent 200 + safe owned copy
+        std::vector<float> kv_a(64u, 0.25f);
+        std::vector<float> kv_b(64u, -0.75f);
+        std::vector<mongrelkv_layer_encode_input> la = {
+            { 5, 64, MONGRELKV_QUANT_INT8_G32, kv_a.data(), kv_a.data() },
+            { 11, 64, MONGRELKV_QUANT_INT8_G32, kv_a.data(), kv_a.data() },
+            { 17, 64, MONGRELKV_QUANT_INT8_G32, kv_a.data(), kv_a.data() },
+            { 23, 64, MONGRELKV_QUANT_INT8_G32, kv_a.data(), kv_a.data() },
+        };
+        std::vector<mongrelkv_layer_encode_input> lb = {
+            { 5, 64, MONGRELKV_QUANT_INT8_G32, kv_b.data(), kv_b.data() },
+            { 11, 64, MONGRELKV_QUANT_INT8_G32, kv_b.data(), kv_b.data() },
+            { 17, 64, MONGRELKV_QUANT_INT8_G32, kv_b.data(), kv_b.data() },
+            { 23, 64, MONGRELKV_QUANT_INT8_G32, kv_b.data(), kv_b.data() },
+        };
+        std::vector<uint8_t> blob_a, blob_b;
+        std::string verr;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, 1u, 1u, la, blob_a, verr), verr.c_str());
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, 1u, 1u, lb, blob_b, verr), verr.c_str());
+
+        mongrelkv_digest_cache dcache(16u);
+        mongrelkv_page_store   pstore(blob_a.size(), 1u); // fits exactly 1 page!
+        std::shared_ptr<const mongrelkv_stored_page> vp1, stored1, vp_dup, vp_conf, vp_full, vp_bad;
+        int st = 0;
+
+        // Fresh valid page: creates owned copy independent of caller buffer
+        std::vector<uint8_t> scratch_a = blob_a;
+        CHECK(mongrelkv_prepare_verified_page_from_view(
+                  nullptr, nullptr, "t1", scratch_a.data(), scratch_a.size(),
+                  "", false, 0u, &dcache, &pstore, vp1, st, verr, nullptr, "h1") &&
+              st == 200 && vp1 != nullptr,
+              "fresh binary view verify succeeds");
+        // Poison caller buffer to prove zero dangling pointers in vp1->parsed!
+        std::fill(scratch_a.begin(), scratch_a.end(), 0xFFu);
+        CHECK(vp1->blob.size() == blob_a.size() &&
+              std::memcmp(vp1->blob.data(), blob_a.data(), blob_a.size()) == 0,
+              "verified page owns independent copy of blob");
+        CHECK(vp1->parsed.valid && !vp1->parsed.mkkv.layers.empty() &&
+              vp1->parsed.mkkv.layers[0].k_data >= vp1->blob.data() &&
+              vp1->parsed.mkkv.layers[0].k_data < vp1->blob.data() + vp1->blob.size(),
+              "rebound parsed pointers must point inside owned page->blob");
+        CHECK(pstore.put_verified("t1", "h1", vp1, stored1, verr) == 200 && stored1.get() == vp1.get(),
+              "put_verified admits view-prepared page zero-copy");
+
+        // Idempotent duplicate on FULL store -> pre-check returns exact existing stored1 pointer with zero copy!
+        CHECK(mongrelkv_prepare_verified_page_from_view(
+                  nullptr, nullptr, "t1", blob_a.data(), blob_a.size(),
+                  "", false, 0u, &dcache, &pstore, vp_dup, st, verr, nullptr, "h1") &&
+              st == 200 && vp_dup.get() == stored1.get(),
+              "idempotent view verify on full store must return existing stored page zero-copy");
+
+        // Different content on same handle -> pre-check rejects 409 without copying!
+        CHECK(!mongrelkv_prepare_verified_page_from_view(
+                  nullptr, nullptr, "t1", blob_b.data(), blob_b.size(),
+                  "", false, 0u, &dcache, &pstore, vp_conf, st, verr, nullptr, "h1") &&
+              st == 409 && vp_conf == nullptr,
+              "conflicting handle on view verify must return 409");
+
+        // New handle on full store -> pre-check rejects 507 without copying!
+        CHECK(!mongrelkv_prepare_verified_page_from_view(
+                  nullptr, nullptr, "t1", blob_b.data(), blob_b.size(),
+                  "", false, 0u, &dcache, &pstore, vp_full, st, verr, nullptr, "h2") &&
+              st == 507 && vp_full == nullptr,
+              "over-capacity view verify must return 507");
+
+        // Bad digest pin on existing blob -> must STILL fail 400 (never bypassed by store hit)!
+        CHECK(!mongrelkv_prepare_verified_page_from_view(
+                  nullptr, nullptr, "t1", blob_a.data(), blob_a.size(),
+                  std::string(64u, '0'), false, 0u, &dcache, &pstore, vp_bad, st, verr, nullptr, "h1") &&
+              st == 400 && vp_bad == nullptr,
+              "bad digest pin must fail closed 400 even when identical blob is already cached");
+
+        // 3e. Canonical base64 strict padding validation, zero-slack decoded buffer, and retained_bytes() DoS defense
+        {
+            auto b64_encode = [](const uint8_t * ptr, size_t n) -> std::string {
+                static constexpr char k_tbl[] =
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                std::string out;
+                out.reserve(((n + 2u) / 3u) * 4u);
+                for (size_t i = 0u; i < n; i += 3u) {
+                    const uint32_t b0 = ptr[i];
+                    const uint32_t b1 = (i + 1u < n) ? ptr[i + 1u] : 0u;
+                    const uint32_t b2 = (i + 2u < n) ? ptr[i + 2u] : 0u;
+                    const uint32_t v  = (b0 << 16u) | (b1 << 8u) | b2;
+                    out.push_back(k_tbl[(v >> 18u) & 0x3Fu]);
+                    out.push_back(k_tbl[(v >> 12u) & 0x3Fu]);
+                    out.push_back((i + 1u < n) ? k_tbl[(v >> 6u) & 0x3Fu] : '=');
+                    out.push_back((i + 2u < n) ? k_tbl[v & 0x3Fu] : '=');
+                }
+                return out;
+            };
+
+            const std::string b64_a = b64_encode(blob_a.data(), blob_a.size());
+            size_t exact_dec = 0u;
+            std::string b64_err;
+            CHECK(mongrelkv_validate_canonical_base64(b64_a.data(), b64_a.size(), MONGRELKV_MAX_BLOB_BYTES, exact_dec, b64_err) &&
+                  exact_dec == blob_a.size(),
+                  "canonical base64 validation must report exact decoded length");
+
+            // Decode valid base64 into exact-sized buffer: retained_bytes() == size() == capacity(), input freed!
+            std::string b64_copy = b64_a;
+            b64_copy.reserve(b64_copy.size() + 65536u); // extra spare capacity on input string
+            mongrelkv_byte_buf dec_buf;
+            CHECK(mongrelkv_decode_base64_to_buf(b64_copy, MONGRELKV_MAX_BLOB_BYTES, dec_buf, b64_err), b64_err.c_str());
+            CHECK(b64_copy.empty(), "mongrelkv_decode_base64_to_buf must release input base64 string on success");
+            CHECK(dec_buf.size() == blob_a.size() &&
+                  dec_buf.capacity() == blob_a.size() &&
+                  dec_buf.retained_bytes() == blob_a.size() &&
+                  std::memcmp(dec_buf.data(), blob_a.data(), blob_a.size()) == 0,
+                  "decoded base64 buffer must retain exact decoded bytes with zero slack");
+
+            // Reject non-canonical trailing '=' padding DoS chains and malformed base64 lengths!
+            std::string padded_dos = b64_a + std::string(4096u, '=');
+            mongrelkv_byte_buf bad_buf;
+            CHECK(!mongrelkv_decode_base64_to_buf(padded_dos, MONGRELKV_MAX_BLOB_BYTES, bad_buf, b64_err) && bad_buf.empty(),
+                  "trailing 4096 '=' padding chain must be rejected fail-closed");
+            const std::vector<std::string> bad_b64_cases = {
+                "",
+                "=",
+                "==",
+                "===",
+                "A===",
+                "AAAA====",
+                "AA====",
+                "AAAA==",
+                "AA=",
+                "AAAAA",
+                "AA=AAA==",
+                b64_a + "====",
+            };
+            for (const auto & bad_in : bad_b64_cases) {
+                std::string tmp = bad_in;
+                CHECK(!mongrelkv_decode_base64_to_buf(tmp, MONGRELKV_MAX_BLOB_BYTES, bad_buf, b64_err) && bad_buf.empty(),
+                      ("invalid/non-canonical base64 must fail closed: " + bad_in).c_str());
+            }
+            // Reject decoded size > max_blob_bytes BEFORE decoding
+            {
+                std::string tmp = b64_a;
+                CHECK(!mongrelkv_decode_base64_to_buf(tmp, blob_a.size() - 1u, bad_buf, b64_err) && bad_buf.empty(),
+                      "base64 payload exceeding max_blob_bytes must fail closed upfront");
+            }
+            // Accept canonical unpadded (AA / AAA), 1-pad (AAA=), 2-pad (AA==), and URL-safe (-_)
+            {
+                std::string s_unpad2 = "AA";
+                std::string s_unpad3 = "AAA";
+                std::string s_url    = "-_8=";
+                mongrelkv_byte_buf b1, b2, b3;
+                CHECK(mongrelkv_decode_base64_to_buf(s_unpad2, 16u, b1, b64_err) && b1.size() == 1u && b1.retained_bytes() == 1u, "unpadded 2-char b64");
+                CHECK(mongrelkv_decode_base64_to_buf(s_unpad3, 16u, b2, b64_err) && b2.size() == 2u && b2.retained_bytes() == 2u, "unpadded 3-char b64");
+                CHECK(mongrelkv_decode_base64_to_buf(s_url, 16u, b3, b64_err) && b3.size() == 2u && b3.retained_bytes() == 2u &&
+                      b3.data()[0] == 0xFBu && b3.data()[1] == 0xFFu, "URL-safe base64");
+            }
+
+            // Defense-in-depth: retained_bytes() accounts for spare vector/string capacity and blocks budget bypass!
+            constexpr size_t k_bloat_cap = 1024u * 1024u; // 1 MiB reserved spare capacity
+            std::string bloated_str;
+            bloated_str.reserve(k_bloat_cap);
+            bloated_str.assign(reinterpret_cast<const char *>(blob_a.data()), blob_a.size());
+            mongrelkv_byte_buf bloated_sbuf(std::move(bloated_str));
+            CHECK(bloated_sbuf.size() == blob_a.size() && bloated_sbuf.retained_bytes() >= k_bloat_cap,
+                  "retained_bytes() must account for oversized std::string spare capacity");
+
+            std::vector<uint8_t> bloated_vec;
+            bloated_vec.reserve(k_bloat_cap);
+            bloated_vec.assign(blob_a.begin(), blob_a.end());
+            mongrelkv_byte_buf bloated_vbuf(std::move(bloated_vec));
+            CHECK(bloated_vbuf.size() == blob_a.size() && bloated_vbuf.retained_bytes() >= k_bloat_cap,
+                  "retained_bytes() must account for oversized std::vector spare capacity");
+
+            // Store with 64 KiB cap (> blob_a.size(), < 1 MiB bloated capacity) must reject bloated page with 507
+            mongrelkv_page_store strict_store(64u * 1024u, 8u);
+            std::shared_ptr<const mongrelkv_stored_page> bloated_page, stored_out;
+            CHECK(mongrelkv_prepare_verified_page(
+                      nullptr, nullptr, "t1", std::move(bloated_sbuf), nullptr,
+                      "", false, 0u, nullptr, bloated_page, verr, nullptr, "bloated_h"),
+                  verr.c_str());
+            CHECK(strict_store.put_verified("t1", "bloated_h", bloated_page, stored_out, verr) == 507 &&
+                  strict_store.entry_count() == 0u && strict_store.total_bytes() == 0u,
+                  "put_verified must charge retained_bytes() and reject 1 MiB-bloated page in 64 KiB store with 507");
+
+            std::vector<uint8_t> bloated_put_vec;
+            bloated_put_vec.reserve(k_bloat_cap);
+            bloated_put_vec.assign(blob_a.begin(), blob_a.end());
+            CHECK(strict_store.put("t1", "bloated_put", std::move(bloated_put_vec), stored_out, verr) == 507 &&
+                  strict_store.entry_count() == 0u && strict_store.total_bytes() == 0u,
+                  "put() must charge retained_bytes() and reject 1 MiB-bloated vector in 64 KiB store with 507");
+
+            // Compact decoded page from mongrelkv_decode_base64_to_buf fits cleanly in the 64 KiB store and erases to 0 bytes!
+            std::shared_ptr<const mongrelkv_stored_page> compact_page;
+            CHECK(mongrelkv_prepare_verified_page(
+                      nullptr, nullptr, "t1", std::move(dec_buf), nullptr,
+                      "", false, 0u, nullptr, compact_page, verr, nullptr, "compact_h"),
+                  verr.c_str());
+            CHECK(strict_store.put_verified("t1", "compact_h", compact_page, stored_out, verr) == 200 &&
+                  strict_store.total_bytes() == blob_a.size(),
+                  "compact decoded page fits within 64 KiB store with exact retained_bytes() accounting");
+            CHECK(strict_store.erase("t1", "compact_h") && strict_store.total_bytes() == 0u,
+                  "erase() must subtract exact retained_bytes() returning total_bytes() to 0");
+        }
+    }
+
+    // Synthetic INT4_G32 scope=9 MLA blob: 27L x 1H x 576D x 5248T gives ~311.35 MiB decoded (> 256 MiB, < 4 GiB) and ~45.9 MiB wire (< 1 GiB).
     constexpr uint32_t T_LONG = 5248u;
     constexpr uint16_t L_LONG = 27u;
     constexpr uint16_t H_LONG = 1u;
@@ -3455,21 +4003,76 @@ static void test_configurable_long_context_limits() {
 
     mongrelkv_parsed parsed;
     std::string err;
-    // Under normative 256 MiB profile -> MUST fail closed
-    CHECK(!mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err),
-          "311 MiB decoded MLA page must be rejected under default 256 MiB decoded cap");
+    if (sizeof(size_t) >= 8) {
+        // Under default 1 GiB / 4 GiB profile -> 311.35 MiB decoded MLA page parses out of the box!
+        CHECK(mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err), err.c_str());
+        CHECK(parsed.n_tokens == T_LONG && parsed.scope_id == MONGRELKV_SCOPE_GENERIC_MLA, "default 4 GiB cap accepts 311 MiB MLA page");
+        CHECK(mongrelkv_decoded_bytes(parsed) == static_cast<size_t>(L_LONG) * T_LONG * H_LONG * D_LONG * sizeof(float),
+              "default 1-plane decoded bytes exact");
 
-    // Under long-context profile (3 GiB wire / 8 GiB decoded) -> MUST parse & validate cleanly!
+        // Tightening via fallback env MONGRELKV_MAX_DECODED_BYTES=256 MiB -> MUST fail closed!
+        env_fb_dec.set("268435456");
+        CHECK(!mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err),
+              "311 MiB decoded MLA page must be rejected when MONGRELKV_MAX_DECODED_BYTES=256 MiB");
+        env_fb_dec.unset();
+
+        // 4 GiB -> 8 GiB long-context boundary check (44-byte MLA header+layer0 claiming 4.29 GiB decoded):
+        // layer 0: 2,000,000 * 1 * 576 * 4 B = 4,608,000,000 B (~4.29 GiB) > 4 GiB default, < 8 GiB long-context.
+        constexpr uint32_t T_4G = 2000000u;
+        const uint32_t k4g_len  = static_cast<uint32_t>(static_cast<size_t>(T_4G) * H_LONG * (D_LONG / 2u));
+        const uint32_t ks4g_len = static_cast<uint32_t>(static_cast<size_t>(T_4G) * H_LONG * (D_LONG / 32u) * 2u);
+        std::vector<uint8_t> mla_4g(MONGRELKV_HEADER_BYTES + MONGRELKV_V2_DESC_BYTES, 0u);
+        std::memcpy(mla_4g.data(), "MKKV", 4u);
+        auto p16 = [&](size_t off, uint16_t v) { mla_4g[off] = (uint8_t)(v & 0xFFu); mla_4g[off + 1] = (uint8_t)(v >> 8); };
+        auto p32 = [&](size_t off, uint32_t v) {
+            mla_4g[off] = (uint8_t)(v & 0xFFu); mla_4g[off + 1] = (uint8_t)((v >> 8) & 0xFFu);
+            mla_4g[off + 2] = (uint8_t)((v >> 16) & 0xFFu); mla_4g[off + 3] = (uint8_t)((v >> 24) & 0xFFu);
+        };
+        p16(4, 2u);
+        mla_4g[6] = MONGRELKV_SCOPE_GENERIC_MLA;
+        mla_4g[7] = 0xFFu;
+        p16(10, H_LONG);
+        p32(12, T_4G);
+        p16(16, 1u);
+        p16(20, 0u);
+        p16(22, D_LONG);
+        mla_4g[24] = static_cast<uint8_t>(MONGRELKV_QUANT_INT4_G32);
+        mla_4g[25] = 32u;
+        p32(28, k4g_len);
+        p32(32, 0u);
+        p32(36, ks4g_len);
+        p32(40, 0u);
+
+        err.clear();
+        CHECK(!mongrelkv_parse(mla_4g.data(), mla_4g.size(), parsed, err) &&
+              err.find("decoded memory budget") != std::string::npos,
+              "4.29 GiB decoded MLA page must fail decoded budget under default 4 GiB cap");
+
+        env_long_ctx.set("1");
+        err.clear();
+        CHECK(!mongrelkv_parse(mla_4g.data(), mla_4g.size(), parsed, err) &&
+              err.find("truncated k_data") != std::string::npos,
+              "4.29 GiB decoded MLA page must pass decoded budget under LLAMA_MONGRELKV_LONG_CONTEXT=1 (8 GiB)");
+        env_long_ctx.unset();
+    } else {
+        // On 32-bit (256 MiB default cap) -> 311 MiB decoded MLA page fails closed.
+        CHECK(!mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err),
+              "311 MiB decoded MLA page must be rejected under 32-bit 256 MiB decoded cap");
+    }
+
+    // Under explicit long-context override (3 GiB wire / 8 GiB decoded on 64-bit) -> MUST parse & validate cleanly!
     mongrelkv_set_limits_override(MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES, MONGRELKV_LONG_CONTEXT_MAX_DECODED_BYTES);
     CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES, "long-context wire cap active");
     CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_LONG_CONTEXT_MAX_DECODED_BYTES, "long-context decoded cap active");
     CHECK(mongrelkv_http_payload_max_bytes() >= MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES, "HTTP payload cap scales for long context");
     CHECK(mongrelkv_max_base64_len() >= MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES, "base64 len overflow-safe");
 
-    CHECK(mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err), err.c_str());
-    CHECK(parsed.n_tokens == T_LONG && parsed.scope_id == MONGRELKV_SCOPE_GENERIC_MLA, "long-context MLA parsed");
-    CHECK(mongrelkv_decoded_bytes(parsed) == static_cast<size_t>(L_LONG) * T_LONG * H_LONG * D_LONG * sizeof(float),
-          "long-context 1-plane decoded bytes exact");
+    if (sizeof(size_t) >= 8) {
+        CHECK(mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err), err.c_str());
+        CHECK(parsed.n_tokens == T_LONG && parsed.scope_id == MONGRELKV_SCOPE_GENERIC_MLA, "long-context MLA parsed");
+        CHECK(mongrelkv_decoded_bytes(parsed) == static_cast<size_t>(L_LONG) * T_LONG * H_LONG * D_LONG * sizeof(float),
+              "long-context 1-plane decoded bytes exact");
+    }
 
     // Clamping to hard ceiling on huge overrides
     mongrelkv_set_limits_override(std::numeric_limits<size_t>::max(), std::numeric_limits<size_t>::max());
@@ -3488,19 +4091,19 @@ static void test_stat_verified_hydrated_first_and_default_sizing() {
         CHECK(MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES == static_cast<size_t>(1024ULL * 1024ULL * 1024ULL),
               "default immutable path cache budget must be 1 GiB on 64-bit");
     }
-    CHECK(MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES == 16u, "default hydrated cache entries must remain 16");
+    CHECK(MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES == 64u, "default hydrated cache entries must be 64");
     CHECK(MONGRELKV_DEFAULT_PATH_META_CACHE_ENTRIES == 1024u, "default path meta cache entries must be 1024");
 
     // LLAMA_MONGRELKV_HYDRATED_CACHE_ENTRIES strict base-10 parser
-    CHECK(mongrelkv_parse_optional_cache_entries_env(nullptr, 16u) == 16u, "null entries env fallback");
-    CHECK(mongrelkv_parse_optional_cache_entries_env("", 16u) == 16u, "empty entries env fallback");
-    CHECK(mongrelkv_parse_optional_cache_entries_env("0", 16u) == 0u, "entries=0 disables cache");
-    CHECK(mongrelkv_parse_optional_cache_entries_env("-1", 16u) == 16u, "negative entries rejected");
-    CHECK(mongrelkv_parse_optional_cache_entries_env("+32", 16u) == 16u, "leading plus entries rejected");
-    CHECK(mongrelkv_parse_optional_cache_entries_env(" 32", 16u) == 16u, "leading whitespace entries rejected");
-    CHECK(mongrelkv_parse_optional_cache_entries_env("32x", 16u) == 16u, "trailing suffix entries rejected");
-    CHECK(mongrelkv_parse_optional_cache_entries_env("64", 16u) == 64u, "valid entries accepted");
-    CHECK(mongrelkv_parse_optional_cache_entries_env("999999999999999", 16u) == MONGRELKV_MAX_HYDRATED_CACHE_ENTRIES,
+    CHECK(mongrelkv_parse_optional_cache_entries_env(nullptr, MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 64u, "null entries env fallback");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 64u, "empty entries env fallback");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("0", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 0u, "entries=0 disables cache");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("-1", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 64u, "negative entries rejected");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("+32", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 64u, "leading plus entries rejected");
+    CHECK(mongrelkv_parse_optional_cache_entries_env(" 32", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 64u, "leading whitespace entries rejected");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("32x", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 64u, "trailing suffix entries rejected");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("128", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 128u, "valid entries accepted");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("999999999999999", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == MONGRELKV_MAX_HYDRATED_CACHE_ENTRIES,
           "huge entries clamped to MONGRELKV_MAX_HYDRATED_CACHE_ENTRIES");
 
     // LLAMA_MONGRELKV_IMMUTABLE_PATH_CACHE_BYTES strict base-10 parser
@@ -4412,14 +5015,45 @@ static void test_direct_confined_file_read_and_byte_buf() {
             }
             CHECK(tail_all_zero, "recycled buffer unused tail must be zeroed on commit_size");
         }
+
+        // Reusing a single mongrelkv_byte_buf across consecutive reads recycles on entry and hits the pool.
+        {
+            mongrelkv_release_io_blob_pool();
+            mongrelkv_byte_buf reusable;
+            std::string canon;
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "pool_a.bin", reusable, canon, err), err.c_str());
+            CHECK(reusable.size() == big_sz && reusable.capacity() == big_sz, "initial reusable read exact capacity");
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "pool_s.bin", reusable, canon, err), err.c_str());
+            CHECK(reusable.size() == small_sz && reusable.capacity() == big_sz,
+                  "consecutive read into same mongrelkv_byte_buf must recycle and reuse its previous buffer");
+        }
+
+        // Pool detachment: mongrelkv_release_io_blob_pool() retires active pool so in-flight buffers CANNOT repopulate it.
+        {
+            mongrelkv_release_io_blob_pool();
+            mongrelkv_byte_buf inflight;
+            std::string canon;
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "pool_a.bin", inflight, canon, err), err.c_str());
+            CHECK(inflight.capacity() == big_sz, "inflight 2 MiB buffer allocated");
+            mongrelkv_release_io_blob_pool(); // retires the pool while `inflight` is still alive
+            inflight.clear();                 // weak_ptr expired -> must NOT repopulate pool!
+
+            mongrelkv_byte_buf after_retire;
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "pool_s.bin", after_retire, canon, err), err.c_str());
+            CHECK(after_retire.size() == small_sz && after_retire.capacity() == small_sz,
+                  "retired pool must prevent outstanding buffers from repopulating (capacity must be exact small_sz, not 2 MiB)");
+        }
         mongrelkv_release_io_blob_pool();
 
         // Pool eviction (max 2 entries) and budget enforcement:
-        // Hold 3 distinct >=1 MiB buffers alive (1.0, 1.4, 2.0 MiB), release in order -> oldest (1.0 MiB) is evicted.
-        const size_t s1 = 1024u * 1024u;
-        const size_t s2 = 1400u * 1024u;
-        const size_t s3 = 2048u * 1024u;
+        // Hold 3 distinct >=1 MiB buffers alive (1.125, 1.4, 2.0 MiB), release in order e1 -> e2 -> e3 -> oldest (e1) is evicted.
+        // Prove e1 was evicted (and NOT reused for 1088 KiB, which is >= 1 MiB and within 12.5% slack of 1152 KiB but NOT 1400 KiB) while e2 & e3 remain cached!
+        const size_t s1      = 1152u * 1024u;
+        const size_t s1_near = 1088u * 1024u; // >= 1 MiB; 1088 * 1.125 = 1224 >= 1152 (matches s1) and < 1400 (excludes s2)
+        const size_t s2      = 1400u * 1024u;
+        const size_t s3      = 2048u * 1024u;
         CHECK(write_file_bytes((base_dir / "ev1.bin").string(), fill_pattern(s1, 0xA1u)), "write ev1.bin");
+        CHECK(write_file_bytes((base_dir / "ev1_near.bin").string(), fill_pattern(s1_near, 0xA4u)), "write ev1_near.bin");
         CHECK(write_file_bytes((base_dir / "ev2.bin").string(), fill_pattern(s2, 0xA2u)), "write ev2.bin");
         CHECK(write_file_bytes((base_dir / "ev3.bin").string(), fill_pattern(s3, 0xA3u)), "write ev3.bin");
         const uint8_t * p2_addr = nullptr;
@@ -4438,13 +5072,17 @@ static void test_direct_confined_file_read_and_byte_buf() {
             e3.clear();
         }
         {
-            mongrelkv_byte_buf r2, r3;
-            std::string c2, c3;
+            mongrelkv_byte_buf r1_near, r2, r3;
+            std::string c1, c2, c3;
+            // Read ev1_near (1088 KiB >= 1 MiB): if e1 (1152 KiB) were still pooled it would have capacity()==s1; eviction guarantees exact capacity==s1_near!
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "ev1_near.bin", r1_near, c1, err), err.c_str());
+            CHECK(r1_near.size() == s1_near && r1_near.capacity() == s1_near,
+                  "oldest 1152 KiB entry must have been evicted by k_max_entries=2");
             CHECK(mongrelkv_read_confined_file(base_dir.string(), "ev2.bin", r2, c2, err), err.c_str());
             CHECK(mongrelkv_read_confined_file(base_dir.string(), "ev3.bin", r3, c3, err), err.c_str());
             CHECK(r2.data() == p2_addr && r3.data() == p3_addr, "pool must retain the 2 newest entries");
         }
-        // Lower budget via mongrelkv_set_limits_override -> clears pool & prevents >budget recycling.
+        // Lower budget via mongrelkv_set_limits_override -> retires pool & prevents >budget recycling.
         mongrelkv_set_limits_override(1536u * 1024u, 0u);
         {
             mongrelkv_byte_buf r_over;
@@ -4487,13 +5125,33 @@ static void test_direct_confined_file_read_and_byte_buf() {
         mongrelkv_release_io_blob_pool();
     }
 
-    // 3c. End-to-end mongrelkv_load_page_from_path_ex + immutable_path_cache exact capacity accounting & teardown pool release.
+    // 3c. End-to-end mongrelkv_load_page_from_path_ex + immutable_path_cache exact capacity accounting (>= 1 MiB page with slack buffer pooled) & teardown pool retirement.
     {
-        const std::vector<uint8_t> page_blob = make_small_valid_mkkv_v2(0.75f);
-        CHECK(!page_blob.empty(), "valid mkkv page blob created");
+        // Build a valid >= 1 MiB MKKV v2 page (1 layer, 256 tokens, 4 kv_heads, head_dim 256, BF16 K+V = 1 MiB + header).
+        const uint32_t n_tok = 256u;
+        const uint16_t n_h   = 4u;
+        const uint16_t hd    = 256u;
+        const size_t   el    = static_cast<size_t>(n_tok) * n_h * hd;
+        std::vector<float> k_f32(el, 0.25f), v_f32(el, -0.5f);
+        std::vector<mongrelkv_layer_encode_input> enc = {
+            { 0u, hd, MONGRELKV_QUANT_BF16, k_f32.data(), v_f32.data() },
+        };
+        std::vector<uint8_t> page_blob;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, n_h, n_tok, enc, page_blob, err), err.c_str());
+        CHECK(page_blob.size() > 1024u * 1024u, "test MKKV v2 page must exceed 1 MiB pool threshold");
         const std::string page_sha = mongrelkv_sha256_hex(page_blob.data(), page_blob.size());
         const uint32_t    page_crc = mongrelkv_crc32(page_blob.data(), page_blob.size());
-        CHECK(write_file_bytes((base_dir / "e2e_page.mkkv").string(), page_blob), "write e2e_page.mkkv");
+        CHECK(write_file_bytes((base_dir / "e2e_big.mkkv").string(), page_blob), "write e2e_big.mkkv");
+
+        // Prime the I/O pool with a slightly larger buffer (+64 KiB, inside 12.5% slack).
+        const size_t slack_sz = page_blob.size() + 64u * 1024u;
+        CHECK(write_file_bytes((base_dir / "slack_prime.bin").string(), fill_pattern(slack_sz, 0x99u)), "write slack_prime.bin");
+        mongrelkv_release_io_blob_pool();
+        {
+            mongrelkv_byte_buf primer;
+            std::string pc;
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "slack_prime.bin", primer, pc, err), err.c_str());
+        } // `primer` (size = page_blob.size() + 64 KiB) is now sitting in the pool.
 
         mongrelkv_path_meta_cache meta_c;
         mongrelkv_immutable_path_cache imm_c(true, 16u * 1024u * 1024u, 8u);
@@ -4507,17 +5165,44 @@ static void test_direct_confined_file_read_and_byte_buf() {
         std::shared_ptr<const mongrelkv_stored_page> loaded;
         mongrelkv_path_load_stats lst;
         CHECK(mongrelkv_load_page_from_path_ex(
-                nullptr, nullptr, nullptr, "t_e2e", base_dir.string(), "e2e_page.mkkv",
+                nullptr, nullptr, nullptr, "t_e2e", base_dir.string(), "e2e_big.mkkv",
                 opts, false, &meta_c, &imm_c, &dig_c, nullptr, loaded, err, &lst), err.c_str());
         CHECK(loaded && loaded->blob.size() == page_blob.size() &&
               loaded->blob.capacity() == page_blob.size() &&
               imm_c.total_bytes() == loaded->blob.capacity() &&
               lst.file_read_count == 1u,
-              "immutable_path_cache must account exact backing capacity");
-        loaded.reset();
+              "immutable_path_cache must reject oversized slack pooled buffers and account exact backing capacity");
+        // Invalidate while `loaded` is still alive -> retires pool so neither cache nor `loaded` repopulates pool.
         imm_c.invalidate();
+        loaded.reset();
         CHECK(imm_c.total_bytes() == 0u && imm_c.entry_count() == 0u,
-              "immutable_path_cache invalidate must drop entries and release I/O pool");
+              "immutable_path_cache invalidate must drop entries");
+        // Confirm pool is empty (no +64 KiB slack buffer left over).
+        {
+            mongrelkv_byte_buf probe;
+            std::string pc;
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "e2e_big.mkkv", probe, pc, err), err.c_str());
+            CHECK(probe.capacity() == page_blob.size(),
+                  "invalidate() must retire pooled buffers so no oversized buffer lingers");
+        }
+        mongrelkv_release_io_blob_pool();
+    }
+
+    // 3e. Allocation-free mongrelkv_parse_bool_env edge cases (mixed case, whitespace, empty, high-bit bytes).
+    {
+        CHECK(mongrelkv_parse_bool_env("TrUe", false) == true, "mixed-case true");
+        CHECK(mongrelkv_parse_bool_env("yEs", false) == true, "mixed-case yes");
+        CHECK(mongrelkv_parse_bool_env("oN", false) == true, "mixed-case on");
+        CHECK(mongrelkv_parse_bool_env("FaLsE", true) == false, "mixed-case false");
+        CHECK(mongrelkv_parse_bool_env("nO", true) == false, "mixed-case no");
+        CHECK(mongrelkv_parse_bool_env("oFf", true) == false, "mixed-case off");
+        CHECK(mongrelkv_parse_bool_env(" true", false) == false && mongrelkv_parse_bool_env("true ", false) == false,
+              "whitespace-padded bool env must fall back to default");
+        CHECK(mongrelkv_parse_bool_env(" true", true) == true && mongrelkv_parse_bool_env("false ", true) == true,
+              "whitespace-padded bool env preserves default true");
+        CHECK(mongrelkv_parse_bool_env("\xC0\xFF", false) == false && mongrelkv_parse_bool_env("\xC0\xFF", true) == true,
+              "high-bit non-ASCII bytes must safely fall back to default");
+        CHECK(mongrelkv_parse_bool_env("yes\x80", false) == false, "trailing high-bit byte rejected");
     }
 
 #if !defined(_WIN32)
@@ -4530,14 +5215,44 @@ static void test_direct_confined_file_read_and_byte_buf() {
         CHECK(write_file_bytes(mut_path.string(), p_big), "write initial mutating.bin");
 
         std::atomic<bool> stop_writer(false);
+        std::atomic<bool> writer_err(false);
+        std::atomic<int>  writer_cycles(0);
         std::thread writer([&]() {
-            int fd = ::open(mut_path.c_str(), O_RDWR);
+            const int fd = ::open(mut_path.c_str(), O_RDWR);
             if (fd < 0) {
+                writer_err.store(true, std::memory_order_relaxed);
                 return;
             }
-            for (int i = 0; !stop_writer.load(std::memory_order_relaxed) && i < 200; ++i) {
-                (void) ::ftruncate(fd, static_cast<off_t>(sz_small));
-                (void) ::pwrite(fd, p_big.data() + sz_small, sz_big - sz_small, static_cast<off_t>(sz_small));
+            for (int i = 0; (i == 0 || !stop_writer.load(std::memory_order_relaxed)) && i < 200; ++i) {
+                if (::ftruncate(fd, static_cast<off_t>(sz_small)) != 0) {
+                    writer_err.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                size_t wrote = 0u;
+                const size_t tail_len = sz_big - sz_small;
+                while (wrote < tail_len) {
+                    const ssize_t n = ::pwrite(
+                            fd,
+                            p_big.data() + sz_small + wrote,
+                            tail_len - wrote,
+                            static_cast<off_t>(sz_small + wrote));
+                    if (n < 0) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        writer_err.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    if (n == 0) {
+                        writer_err.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    wrote += static_cast<size_t>(n);
+                }
+                if (writer_err.load(std::memory_order_relaxed)) {
+                    break;
+                }
+                writer_cycles.fetch_add(1, std::memory_order_relaxed);
             }
             ::close(fd);
         });
@@ -4547,9 +5262,19 @@ static void test_direct_confined_file_read_and_byte_buf() {
             std::string mc, merr;
             const bool ok_r = mongrelkv_read_confined_file(base_dir.string(), "mutating.bin", mb, mc, merr);
             if (ok_r) {
+                // Note: on Linux tmpfs, shmem_file_read_iter can observe zeroed tail holes concurrently with
+                // ftruncate()+pwrite() above sz_small; [0, sz_small) is never truncated or overwritten,
+                // and every returned tail byte in [sz_small, mb.size()) must be either the written p_big byte or a zero hole.
                 if (mb.size() < sz_small || mb.size() > sz_big ||
-                    std::memcmp(mb.data(), p_big.data(), mb.size()) != 0) {
+                    std::memcmp(mb.data(), p_big.data(), sz_small) != 0) {
                     any_bad = true;
+                } else {
+                    for (size_t i = sz_small; i < mb.size(); ++i) {
+                        if (mb.data()[i] != p_big[i] && mb.data()[i] != 0u) {
+                            any_bad = true;
+                            break;
+                        }
+                    }
                 }
             } else if (!mb.empty()) {
                 any_bad = true;
@@ -4557,6 +5282,7 @@ static void test_direct_confined_file_read_and_byte_buf() {
         }
         stop_writer.store(true, std::memory_order_relaxed);
         writer.join();
+        CHECK(!writer_err.load() && writer_cycles.load() > 0, "concurrent truncate/grow writer must execute cleanly");
         CHECK(!any_bad, "concurrent truncate/grow must either read exact prefix bytes or fail closed with empty buffer");
     }
 #endif
@@ -4601,6 +5327,1742 @@ static void test_direct_confined_file_read_and_byte_buf() {
 #endif
     }
 }
+
+static void test_pipelined_and_concurrent_digests() {
+    namespace fs = std::filesystem;
+    std::string err;
+
+    struct cleanup_guard {
+        fs::path dir;
+        bool     owned = false;
+        ~cleanup_guard() {
+            mongrelkv_set_read_fail_after_bytes_override(0u);
+            mongrelkv_set_worker_threads_override(0u);
+            mongrelkv_set_limits_override(0u, 0u);
+            mongrelkv_release_io_blob_pool();
+            if (owned && !dir.empty()) {
+                std::error_code ec;
+                fs::remove_all(dir, ec);
+            }
+        }
+    };
+
+    cleanup_guard guard{};
+    fs::path tmp_root;
+    {
+        const uint64_t now_ns = static_cast<uint64_t>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+        const size_t tid_h = std::hash<std::thread::id>{}(std::this_thread::get_id());
+#if !defined(_WIN32)
+        const uint64_t pid = static_cast<uint64_t>(::getpid());
+#else
+        const uint64_t pid = 0u;
+#endif
+        for (uint64_t attempt = 0u; attempt < 1000u; ++attempt) {
+            const fs::path cand = fs::temp_directory_path() /
+                    ("mkkv_pipe_digest_test_" + std::to_string(pid) + "_" +
+                     std::to_string(tid_h) + "_" + std::to_string(now_ns + attempt));
+            std::error_code ec;
+            if (fs::create_directory(cand, ec)) {
+                tmp_root    = cand;
+                guard.dir   = cand;
+                guard.owned = true;
+                break;
+            }
+        }
+        CHECK(guard.owned, "failed to create exclusive temp directory for pipelined digest test");
+    }
+    const fs::path base_dir = tmp_root / "pages";
+    fs::create_directories(base_dir);
+
+    // Build 3 valid MKKV v2 pages spanning small (<1 MiB), boundary (~1.0 MiB, 2-thread threshold),
+    // and multi-chunk (~9.0 MiB, crossing multiple 4 MiB pipeline chunks with odd tail).
+    auto build_page = [&](uint32_t n_tok, float scale_seed, std::vector<uint8_t> & blob) {
+        const uint16_t n_h = 4u;
+        const uint16_t hd  = 256u;
+        const size_t   el  = static_cast<size_t>(n_tok) * n_h * hd;
+        std::vector<float> k_f32(el), v_f32(el);
+        for (size_t i = 0; i < el; ++i) {
+            k_f32[i] = std::sin(static_cast<float>(i) * 0.013f + scale_seed) * 1.5f;
+            v_f32[i] = std::cos(static_cast<float>(i) * 0.017f - scale_seed) * 1.25f;
+        }
+        std::vector<mongrelkv_layer_encode_input> enc = {
+            { 0u, hd, MONGRELKV_QUANT_BF16, k_f32.data(), v_f32.data() },
+        };
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, n_h, n_tok, enc, blob, err), err.c_str());
+    };
+
+    std::vector<uint8_t> p_small, p_mid, p_large;
+    build_page(19u,   0.1f, p_small);  // ~78 KiB (< 1 MiB)
+    build_page(261u,  0.4f, p_mid);    // ~1.04 MiB (>= 1 MiB, < 2 MiB -> 2-thread mode)
+    build_page(2317u, 0.9f, p_large);  // ~9.27 MiB (> 2 * 4 MiB chunks + odd tail -> 3-thread mode)
+    CHECK(p_small.size() < 1024u * 1024u, "p_small must be < 1 MiB");
+    CHECK(p_mid.size() > 1024u * 1024u && p_mid.size() < 2u * 1024u * 1024u, "p_mid must lie in [1 MiB, 2 MiB)");
+    CHECK(p_large.size() > 8u * 1024u * 1024u && (p_large.size() % (4u * 1024u * 1024u)) != 0u,
+          "p_large must span multiple 4 MiB pipeline chunks with non-zero remainder");
+
+    const std::pair<const char *, const std::vector<uint8_t> *> cases[] = {
+        { "small.mkkv", &p_small },
+        { "mid.mkkv",   &p_mid   },
+        { "large.mkkv", &p_large },
+    };
+
+    for (const auto & tc : cases) {
+        const std::vector<uint8_t> & blob = *tc.second;
+        const std::string ref_sha = hash_sha256_hex(blob.data(), blob.size());
+        const uint32_t    ref_crc = crc32_ieee(blob.data(), blob.size());
+        CHECK(mongrelkv_sha256_hex(blob.data(), blob.size()) == ref_sha, "mongrelkv_sha256_hex parity");
+        CHECK(mongrelkv_crc32(blob.data(), blob.size()) == ref_crc, "mongrelkv_crc32 parity");
+        CHECK(write_file_bytes((base_dir / tc.first).string(), blob), "write pipelined test page");
+
+        // Verify 1-thread, 2-thread, 3-thread, and auto worker overrides all produce bit-exact digests
+        // across BOTH strict_disk_reverify (direct load_page_from_path_ex) AND immutable_path_cache::load_page.
+        for (size_t nt : { size_t(1u), size_t(2u), size_t(3u), size_t(0u) }) {
+            mongrelkv_set_worker_threads_override(nt);
+
+            mongrelkv_digest_cache dcache(16u);
+            mongrelkv_inject_options opts;
+            opts.tenant_id          = "t_pipe";
+            opts.expected_sha256    = ref_sha;
+            opts.has_expected_crc32 = true;
+            opts.expected_crc32     = ref_crc;
+
+            std::shared_ptr<const mongrelkv_stored_page> page_direct;
+            mongrelkv_path_load_stats lst;
+            CHECK(mongrelkv_load_page_from_path_ex(
+                    nullptr, nullptr, nullptr, "t_pipe", base_dir.string(), tc.first,
+                    opts, /*strict_disk_reverify=*/true, nullptr, nullptr, &dcache, nullptr,
+                    page_direct, err, &lst), err.c_str());
+            CHECK(page_direct && page_direct->sha256 == ref_sha && page_direct->crc32 == ref_crc &&
+                  page_direct->blob.size() == blob.size() &&
+                  std::memcmp(page_direct->blob.data(), blob.data(), blob.size()) == 0,
+                  "pipelined direct path load must match reference SHA-256, CRC32, and bytes bit-for-bit");
+
+            mongrelkv_immutable_path_cache icache(false);
+            std::shared_ptr<const mongrelkv_stored_page> page_ic;
+            mongrelkv_prepare_stats pst;
+            CHECK(icache.load_page(
+                    nullptr, nullptr, "t_pipe", base_dir.string(), tc.first,
+                    ref_sha, true, ref_crc, &dcache, page_ic, err, &pst), err.c_str());
+            CHECK(page_ic && page_ic->sha256 == ref_sha && page_ic->crc32 == ref_crc,
+                  "pipelined immutable_path_cache::load_page (disabled) must match reference digests");
+
+            mongrelkv_immutable_path_cache icache_on(true, 64u * 1024u * 1024u, 8u);
+            std::shared_ptr<const mongrelkv_stored_page> page_ic_on, page_ic_hit;
+            mongrelkv_prepare_stats pst_on, pst_hit;
+            CHECK(icache_on.load_page(
+                    nullptr, nullptr, "t_pipe", base_dir.string(), tc.first,
+                    ref_sha, true, ref_crc, &dcache, page_ic_on, err, &pst_on), err.c_str());
+            CHECK(page_ic_on && !pst_on.immutable_path_cache_hit &&
+                  page_ic_on->sha256 == ref_sha && page_ic_on->crc32 == ref_crc &&
+                  page_ic_on->blob.capacity() == blob.size() &&
+                  icache_on.total_bytes() == blob.size(),
+                  "pipelined enabled immutable_path_cache::load_page must cache exact capacity and match digests");
+            CHECK(icache_on.load_page(
+                    nullptr, nullptr, "t_pipe", base_dir.string(), tc.first,
+                    ref_sha, true, ref_crc, &dcache, page_ic_hit, err, &pst_hit), err.c_str());
+            CHECK(page_ic_hit && pst_hit.immutable_path_cache_hit &&
+                  page_ic_hit->sha256 == ref_sha && page_ic_hit->crc32 == ref_crc,
+                  "second enabled immutable_path_cache::load_page must hit cache");
+
+            // Fail-closed digest pin checks on pipelined path.
+            std::string bad_sha = ref_sha;
+            bad_sha[0] = (bad_sha[0] == 'a') ? 'b' : 'a';
+            std::shared_ptr<const mongrelkv_stored_page> page_bad;
+            CHECK(!icache.load_page(
+                    nullptr, nullptr, "t_pipe", base_dir.string(), tc.first,
+                    bad_sha, true, ref_crc, &dcache, page_bad, err) && !page_bad,
+                  "pipelined load must fail closed on expected_sha256 mismatch");
+            CHECK(!icache.load_page(
+                    nullptr, nullptr, "t_pipe", base_dir.string(), tc.first,
+                    ref_sha, true, ref_crc ^ 1u, &dcache, page_bad, err) && !page_bad,
+                  "pipelined load must fail closed on expected_crc32 mismatch");
+
+            // Concurrent in-memory prepare & page_store::put parity (1t vs multi-thread).
+            std::shared_ptr<const mongrelkv_stored_page> page_mem;
+            CHECK(mongrelkv_prepare_verified_page(
+                    nullptr, nullptr, "t_pipe", std::vector<uint8_t>(blob), nullptr,
+                    ref_sha, true, ref_crc, nullptr, page_mem, err), err.c_str());
+            CHECK(page_mem && page_mem->sha256 == ref_sha && page_mem->crc32 == ref_crc,
+                  "in-memory mongrelkv_prepare_verified_page must match reference digests");
+        }
+    }
+
+    // Verify mongrelkv_page_store::put concurrent digest path on >= 1 MiB page.
+    {
+        mongrelkv_set_worker_threads_override(4u);
+        mongrelkv_page_store store(32u * 1024u * 1024u, 8u);
+        std::shared_ptr<const mongrelkv_stored_page> stored;
+        const std::string ref_sha = hash_sha256_hex(p_mid.data(), p_mid.size());
+        const uint32_t    ref_crc = crc32_ieee(p_mid.data(), p_mid.size());
+        CHECK(store.put("t_pipe", "h_mid", std::vector<uint8_t>(p_mid), stored, err) == 200, err.c_str());
+        CHECK(stored && stored->sha256 == ref_sha && stored->crc32 == ref_crc,
+              "page_store::put concurrent digest must match reference SHA-256 and CRC32");
+    }
+
+    // Deterministic post-chunk-1 read-abort test: guarantees 3-thread pipeline workers are active
+    // after >=4 MiB published, then injects an I/O error and verifies clean worker join, empty fail-closed
+    // output, non-recycled discard, and bit-exact subsequent load.
+    {
+        const std::string ref_sha = hash_sha256_hex(p_large.data(), p_large.size());
+        const uint32_t    ref_crc = crc32_ieee(p_large.data(), p_large.size());
+        mongrelkv_set_worker_threads_override(3u);
+        mongrelkv_set_read_fail_after_bytes_override(4u * 1024u * 1024u);
+
+        mongrelkv_inject_options opts;
+        opts.tenant_id          = "t_pipe";
+        opts.expected_sha256    = ref_sha;
+        opts.has_expected_crc32 = true;
+        opts.expected_crc32     = ref_crc;
+
+        std::shared_ptr<const mongrelkv_stored_page> aborted_page;
+        std::string aerr;
+        CHECK(!mongrelkv_load_page_from_path_ex(
+                nullptr, nullptr, nullptr, "t_pipe", base_dir.string(), "large.mkkv",
+                opts, /*strict_disk_reverify=*/true, nullptr, nullptr, nullptr, nullptr, aborted_page, aerr) &&
+              aborted_page == nullptr &&
+              aerr.find("injected I/O error") != std::string::npos,
+              "deterministic post-chunk-1 read abort must fire injected error and join all pipeline workers cleanly");
+
+        mongrelkv_set_read_fail_after_bytes_override(0u);
+        std::shared_ptr<const mongrelkv_stored_page> clean_page;
+        CHECK(mongrelkv_load_page_from_path_ex(
+                nullptr, nullptr, nullptr, "t_pipe", base_dir.string(), "large.mkkv",
+                opts, /*strict_disk_reverify=*/true, nullptr, nullptr, nullptr, nullptr, clean_page, err), err.c_str());
+        CHECK(clean_page && clean_page->sha256 == ref_sha && clean_page->crc32 == ref_crc &&
+              clean_page->blob.size() == p_large.size(),
+              "subsequent 3-thread pipelined load after abort must succeed bit-exact");
+    }
+
+    // Verify pipelined worker abort/join safety under concurrent truncation (multi-thread mode).
+#if !defined(_WIN32)
+    {
+        mongrelkv_set_worker_threads_override(3u);
+        const fs::path trunc_path = base_dir / "trunc_pipe.mkkv";
+        CHECK(write_file_bytes(trunc_path.string(), p_large), "write trunc_pipe.mkkv");
+        const size_t half_sz = p_large.size() / 2u;
+
+        // Precompute digests BEFORE launching mutator so reader immediately overlaps active truncation cycles.
+        const std::string ref_sha = hash_sha256_hex(p_large.data(), p_large.size());
+        const uint32_t    ref_crc = crc32_ieee(p_large.data(), p_large.size());
+        mongrelkv_inject_options opts;
+        opts.tenant_id          = "t_pipe";
+        opts.expected_sha256    = ref_sha;
+        opts.has_expected_crc32 = true;
+        opts.expected_crc32     = ref_crc;
+
+        std::atomic<bool> stop_mut(false);
+        std::atomic<bool> mut_err(false);
+        std::atomic<int>  mut_cycles(0);
+        std::thread mutator([&]() {
+            const int fd = ::open(trunc_path.c_str(), O_RDWR);
+            if (fd < 0) {
+                mut_err.store(true, std::memory_order_relaxed);
+                return;
+            }
+            for (int i = 0; i == 0 || !stop_mut.load(std::memory_order_relaxed); ++i) {
+                if (::ftruncate(fd, static_cast<off_t>(half_sz)) != 0) {
+                    mut_err.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                size_t wrote = 0u;
+                const size_t rem = p_large.size() - half_sz;
+                while (wrote < rem) {
+                    const ssize_t n = ::pwrite(
+                            fd, p_large.data() + half_sz + wrote, rem - wrote, static_cast<off_t>(half_sz + wrote));
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        mut_err.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    if (n == 0) {
+                        mut_err.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    wrote += static_cast<size_t>(n);
+                }
+                if (mut_err.load(std::memory_order_relaxed)) {
+                    break;
+                }
+                mut_cycles.fetch_add(1, std::memory_order_relaxed);
+                std::this_thread::yield();
+            }
+            ::close(fd);
+        });
+
+        bool bad_state = false;
+        for (int r = 0; r < 20; ++r) {
+            std::shared_ptr<const mongrelkv_stored_page> out_p;
+            std::string lerr;
+            const bool ok_l = mongrelkv_load_page_from_path_ex(
+                    nullptr, nullptr, nullptr, "t_pipe", base_dir.string(), "trunc_pipe.mkkv",
+                    opts, /*strict_disk_reverify=*/true, nullptr, nullptr, nullptr, nullptr, out_p, lerr);
+            if (ok_l) {
+                if (!out_p || out_p->sha256 != ref_sha || out_p->crc32 != ref_crc ||
+                    out_p->blob.size() != p_large.size()) {
+                    bad_state = true;
+                }
+            } else if (out_p != nullptr) {
+                bad_state = true;
+            }
+        }
+        stop_mut.store(true, std::memory_order_relaxed);
+        mutator.join();
+        CHECK(!mut_err.load() && mut_cycles.load() > 0, "pipelined truncation mutator must succeed");
+        CHECK(!bad_state, "pipelined load under concurrent truncation must either verify bit-exact or fail closed cleanly");
+    }
+#endif
+}
+
+static void test_hydrated_precheck_and_default_entry_cap() {
+    llama_backend_init();
+    {
+        // 1. Verify conservative lower-bound estimator & pre-capture budget/generation/residency skip
+        // across GQA (F16, Q8_0, v_trans=false/true) and K-only MLA caches.
+        auto verify_kv_cache_precheck = [&](bool is_mla, ggml_type tk, ggml_type tv, bool v_trans) {
+            const uint32_t n_layers   = 2u;
+            const uint32_t n_kv_heads = is_mla ? 1u : 2u;
+            const uint32_t head_dim   = 64u;
+            const uint32_t n_tokens   = 16u;
+            const size_t   elems      = static_cast<size_t>(n_tokens) * n_kv_heads * head_dim;
+
+            std::unique_ptr<llama_model> m(llama_model_create(
+                    is_mla ? LLM_ARCH_DEEPSEEK2 : LLM_ARCH_LLAMA, llama_model_default_params()));
+            m->attn_rot = false;
+            m->hparams = {};
+            m->hparams.n_layer_all = n_layers;
+            m->hparams.n_head_arr.fill(n_kv_heads * 2u);
+            m->hparams.n_head_kv_arr.fill(n_kv_heads);
+            if (is_mla) {
+                m->hparams.n_embd_head_k_mla_impl = head_dim;
+                m->hparams.n_embd_head_v_mla_impl = head_dim;
+                m->hparams.n_embd_head_k_full     = head_dim;
+                m->hparams.n_embd_head_v_full     = head_dim;
+            } else {
+                m->hparams.n_embd_head_k_full = head_dim;
+                m->hparams.n_embd_head_v_full = head_dim;
+            }
+            std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+            m->layers.resize(n_layers);
+
+            llama_kv_cache kv(*m, false, m->hparams, tk, is_mla ? tk : tv,
+                    v_trans, /*offload=*/false, /*unified=*/true,
+                    64u, 2u, 0u, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+            std::vector<float> k_in(elems, 0.25f), v_in(elems, -0.25f);
+            llama_kv_layer_view lvs[2] = {
+                { 0u, n_kv_heads, head_dim, k_in.data(), is_mla ? nullptr : v_in.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                { 1u, n_kv_heads, head_dim, k_in.data(), is_mla ? nullptr : v_in.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+            };
+            CHECK(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tokens, lvs, n_layers) == 0,
+                  "inject seed KV for hydrated precheck test");
+
+            const size_t min_est = mongrelkv_estimate_min_hydrated_snapshot_bytes(&kv, n_tokens, lvs, n_layers);
+            // Duplicate layer views in estimator must not double-count.
+            llama_kv_layer_view lvs_dup[3] = { lvs[0], lvs[1], lvs[0] };
+            CHECK(mongrelkv_estimate_min_hydrated_snapshot_bytes(&kv, n_tokens, lvs_dup, 3u) == min_est,
+                  "estimator must deduplicate repeated layer_idx entries");
+            // Passing idx/recr views for a non-hybrid plain KV cache must NOT inflate the estimate.
+            llama_idx_layer_view dummy_iv{ 0u, 64u, 0u, 0u, nullptr, nullptr, nullptr };
+            llama_recurrent_layer_view dummy_rv{ 0u, 1024u, 4096u, 512u, nullptr, nullptr, nullptr };
+            CHECK(mongrelkv_estimate_min_hydrated_snapshot_bytes(&kv, n_tokens, lvs, n_layers, &dummy_iv, 1u, &dummy_rv, 1u) == min_est,
+                  "estimator must ignore idx/recr views on non-hybrid plain KV memory");
+
+            llama_memory_hydrated_snapshot * raw_ref = llama_memory_seq_capture_hydrated_snapshot(&kv, 0, 0, n_tokens);
+            CHECK(raw_ref != nullptr, "reference hydrated snapshot capture must succeed");
+            const size_t actual_nbytes = llama_memory_hydrated_snapshot_nbytes(raw_ref);
+            llama_memory_hydrated_snapshot_free(raw_ref);
+
+            CHECK(min_est > 0u && min_est <= actual_nbytes,
+                  "estimated min hydrated snapshot bytes must be positive and strictly <= actual allocated snapshot size");
+
+            const std::string sha = mongrelkv_sha256_hex("hyd_precheck", 12u);
+            const uint32_t    crc = mongrelkv_crc32("hyd_precheck", 12u);
+
+            // (a) Uncacheable (max_bytes = min_est - 1): MUST skip BEFORE capture allocation/copy!
+            {
+                mongrelkv_hydrated_cache small_c(min_est - 1u, 16u);
+                mongrelkv_hydrated_cache_key key{ "t1", sha, crc, 0, 0, "geom", small_c.generation() };
+                CHECK(!small_c.can_admit(min_est, small_c.generation()), "can_admit must reject min_est > max_bytes");
+                CHECK(!small_c.can_admit(key, min_est), "keyed can_admit must reject min_est > max_bytes");
+                bool skipped = false;
+                const bool inserted = mongrelkv_try_cache_hydrated_snapshot(
+                        &kv, 0, 0, n_tokens, n_layers, min_est, "t1", sha, crc, key, &small_c, &skipped);
+                CHECK(!inserted && skipped && small_c.entry_count() == 0u && small_c.total_bytes() == 0u,
+                      "uncacheable snapshot must be skipped BEFORE capture allocation/copy");
+            }
+
+            // (b) Exact-fit boundary (max_bytes = actual_nbytes): MUST NOT false-skip; must capture & insert cleanly!
+            {
+                mongrelkv_hydrated_cache exact_c(actual_nbytes, 16u);
+                mongrelkv_hydrated_cache_key key{ "t1", sha, crc, 0, 0, "geom", exact_c.generation() };
+                CHECK(exact_c.can_admit(key, min_est), "can_admit must accept min_est <= max_bytes");
+                bool skipped = false;
+                const bool inserted = mongrelkv_try_cache_hydrated_snapshot(
+                        &kv, 0, 0, n_tokens, n_layers, min_est, "t1", sha, crc, key, &exact_c, &skipped);
+                CHECK(inserted && !skipped && exact_c.entry_count() == 1u && exact_c.total_bytes() == actual_nbytes,
+                      "exact-fit snapshot must not false-skip and must populate hydrated cache");
+
+                // (c) Already-resident key (concurrent cold miss): MUST skip redundant capture!
+                bool skipped_dup = false;
+                const bool inserted_dup = mongrelkv_try_cache_hydrated_snapshot(
+                        &kv, 0, 0, n_tokens, n_layers, min_est, "t1", sha, crc, key, &exact_c, &skipped_dup);
+                CHECK(!inserted_dup && skipped_dup && exact_c.entry_count() == 1u,
+                      "already-resident key must skip duplicate hydrated capture");
+
+                // (d) Stale invalidation generation: MUST skip before capture!
+                exact_c.invalidate();
+                bool skipped_stale = false;
+                const bool inserted_stale = mongrelkv_try_cache_hydrated_snapshot(
+                        &kv, 0, 0, n_tokens, n_layers, min_est, "t1", sha, crc, key, &exact_c, &skipped_stale);
+                CHECK(!inserted_stale && skipped_stale && exact_c.entry_count() == 0u,
+                      "stale generation key must skip hydrated capture before allocation");
+            }
+
+            // (e) Disabled cache (max_entries=0 or max_bytes=0): MUST skip before capture!
+            {
+                mongrelkv_hydrated_cache zero_e(actual_nbytes * 4u, 0u);
+                mongrelkv_hydrated_cache_key key{ "t1", sha, crc, 0, 0, "geom", zero_e.generation() };
+                bool skipped = false;
+                CHECK(!mongrelkv_try_cache_hydrated_snapshot(
+                        &kv, 0, 0, n_tokens, n_layers, min_est, "t1", sha, crc, key, &zero_e, &skipped) && skipped,
+                      "max_entries=0 must skip hydrated capture before allocation");
+            }
+        };
+
+        verify_kv_cache_precheck(/*is_mla=*/false, GGML_TYPE_F16,  GGML_TYPE_F16,  /*v_trans=*/false);
+        verify_kv_cache_precheck(/*is_mla=*/false, GGML_TYPE_F16,  GGML_TYPE_F16,  /*v_trans=*/true);
+        verify_kv_cache_precheck(/*is_mla=*/false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, /*v_trans=*/false);
+        verify_kv_cache_precheck(/*is_mla=*/true,  GGML_TYPE_F16,  GGML_TYPE_F16,  /*v_trans=*/false);
+
+        // 1b. Hybrid (attention + recurrent, including quantized Q4_0 recurrent) lower-bound estimator & pre-capture skip.
+        for (ggml_type rtype : { GGML_TYPE_F32, GGML_TYPE_Q4_0 }) {
+            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_NEMOTRON_H_MOE, llama_model_default_params()));
+            m->hparams = {};
+            m->hparams.n_layer_all        = 2;
+            m->hparams.n_embd             = 64;
+            m->hparams.n_embd_head_k_full = 64;
+            m->hparams.n_embd_head_v_full = 64;
+            m->hparams.ssm_d_conv         = 4;
+            m->hparams.ssm_d_inner        = 64;
+            m->hparams.ssm_d_state        = 32;
+            m->hparams.ssm_dt_rank        = 2;
+            m->hparams.ssm_n_group        = 1;
+            m->hparams.n_head_arr.fill(0);
+            m->hparams.n_head_kv_arr.fill(0);
+            m->hparams.is_recr_impl.fill(0);
+            m->hparams.is_recr_impl[0]  = 1;
+            m->hparams.n_head_arr[1]    = 2;
+            m->hparams.n_head_kv_arr[1] = 1;
+            std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+            m->layers.resize(2);
+
+            llama_memory_hybrid hmem(
+                    *m, false,
+                    GGML_TYPE_F16, GGML_TYPE_F16, false, 32, 0, LLAMA_SWA_TYPE_NONE,
+                    rtype, rtype, 2,
+                    2, 0, false, false, true,
+                    [&](int32_t il) { return llama_model_has_kv_layer(m.get(), il); },
+                    [&](int32_t il) { return llama_model_is_recurrent_layer(m.get(), il); });
+
+            const uint32_t n_tok = 8u;
+            std::vector<float> k1(n_tok * 64u, 0.25f), v1(n_tok * 64u, -0.25f);
+            std::vector<float> r0(m->hparams.n_embd_r(), 0.125f), s0(m->hparams.n_embd_s(), -0.125f);
+            llama_kv_layer_view kv_v{ 1u, 1u, 64u, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+            llama_recurrent_layer_view rv{ 0u, m->hparams.n_embd_r(), m->hparams.n_embd_s(), 0u, r0.data(), s0.data(), nullptr };
+            llama_hybrid_state_view hsv{ &kv_v, 1u, &rv, 1u, nullptr, 0u, nullptr, 0u };
+            CHECK(llama_memory_seq_inject_hybrid_state(&hmem, 0, 0, n_tok, &hsv) == 0,
+                  "inject seed hybrid state for hydrated precheck test");
+
+            const size_t min_est = mongrelkv_estimate_min_hydrated_snapshot_bytes(
+                    &hmem, n_tok, &kv_v, 1u, nullptr, 0u, &rv, 1u);
+            llama_memory_hydrated_snapshot * raw_ref = llama_memory_seq_capture_hydrated_snapshot(&hmem, 0, 0, n_tok);
+            CHECK(raw_ref != nullptr, "reference hybrid hydrated snapshot capture must succeed");
+            const size_t actual_nbytes = llama_memory_hydrated_snapshot_nbytes(raw_ref);
+            llama_memory_hydrated_snapshot_free(raw_ref);
+            CHECK(min_est > 0u && min_est <= actual_nbytes,
+                  "hybrid min hydrated snapshot estimate must be positive and strictly <= actual snapshot bytes");
+
+            const std::string sha = mongrelkv_sha256_hex("hyb_precheck", 12u);
+            const uint32_t    crc = mongrelkv_crc32("hyb_precheck", 12u);
+            mongrelkv_hydrated_cache tiny_c(min_est - 1u, 16u);
+            mongrelkv_hydrated_cache_key k{ "t1", sha, crc, 0, 0, "g", tiny_c.generation() };
+            bool skipped = false;
+            CHECK(!mongrelkv_try_cache_hydrated_snapshot(
+                    &hmem, 0, 0, n_tok, 2u, min_est, "t1", sha, crc, k, &tiny_c, &skipped) &&
+                  skipped && tiny_c.entry_count() == 0u,
+                  "uncacheable hybrid snapshot must skip before capture allocation/copy");
+
+            mongrelkv_hydrated_cache fit_c(actual_nbytes, 16u);
+            mongrelkv_hydrated_cache_key k2{ "t1", sha, crc, 0, 0, "g", fit_c.generation() };
+            bool skipped2 = false;
+            CHECK(mongrelkv_try_cache_hydrated_snapshot(
+                    &hmem, 0, 0, n_tok, 2u, min_est, "t1", sha, crc, k2, &fit_c, &skipped2) &&
+                  !skipped2 && fit_c.entry_count() == 1u && fit_c.total_bytes() == actual_nbytes,
+                  "exact-fit hybrid snapshot must not false-skip and must populate cache");
+
+            // Overflow saturation check in estimator (must return SIZE_MAX rather than wrapping).
+            llama_kv_layer_view huge_kv = kv_v;
+            huge_kv.n_kv_heads = std::numeric_limits<uint32_t>::max();
+            huge_kv.head_dim   = std::numeric_limits<uint32_t>::max();
+            CHECK(mongrelkv_estimate_min_hydrated_snapshot_bytes(
+                    &hmem, std::numeric_limits<uint32_t>::max(), &huge_kv, 1u) == std::numeric_limits<size_t>::max(),
+                  "estimator overflow must saturate to SIZE_MAX");
+        }
+
+        // 1c. llama_memory_hybrid_idx (attention + recurrent + QSA indexer + PLE) lower-bound estimator & pre-capture skip.
+        {
+            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+            m->attn_rot = false;
+            m->hparams = {};
+            m->hparams.n_layer_all            = 2;
+            m->hparams.n_embd                 = 8;
+            m->hparams.n_embd_head_k_full     = 32;
+            m->hparams.n_embd_head_v_full     = 32;
+            m->hparams.n_head_arr.fill(1);
+            m->hparams.n_head_kv_arr.fill(1);
+            m->hparams.is_recr_impl.fill(0);
+            m->hparams.is_recr_impl[0]        = 1;
+            m->hparams.is_recr_impl[1]        = 0;
+            m->hparams.ssm_d_conv             = 4;
+            m->hparams.ssm_d_state            = 8;
+            m->hparams.ssm_n_group            = 2;
+            m->hparams.ssm_dt_rank            = 4;
+            m->hparams.ssm_d_inner            = 32;
+            m->hparams.indexer_head_size      = 16;
+            m->hparams.indexer_kpool          = 2;
+            m->hparams.indexer_kpool_row      = 2;
+            m->hparams.indexer_kpool_by_order = true;
+            m->hparams.dsv4_hc_mult           = 2;
+            m->hparams.ple_ngram_size         = 2;
+            m->hparams.ple_conv_kernel        = 3;
+            m->hparams.ple_n_heads            = 4;
+            m->hparams.is_ple_impl.reset();
+            m->hparams.is_ple_impl.set(0);
+            std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+            m->layers.resize(2);
+
+            llama_memory_hybrid_idx himem(
+                    *m, false,
+                    GGML_TYPE_F16, GGML_TYPE_F16, false, 32, 0, LLAMA_SWA_TYPE_NONE,
+                    GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                    2, 0, false, false, true,
+                    [&](int32_t il) { return !m->hparams.is_recr(il); },
+                    [&](int32_t il) { return  m->hparams.is_recr(il); },
+                    [&](int32_t il) { return !m->hparams.is_recr(il); });
+
+            const uint32_t n_tok  = 6u;
+            const uint32_t n_pool = n_tok / 2u;
+            std::vector<float> k1(n_tok * 32u, 0.25f), v1(n_tok * 32u, -0.25f);
+            std::vector<float> r0(m->hparams.n_embd_r(), 0.25f);
+            std::vector<float> s0(m->hparams.n_embd_s(), -0.5f);
+            std::vector<float> p0(llama_model_ple_conv_state_size(m.get()), 0.75f);
+            std::vector<float> ring_k(64u * 16u, 0.125f);
+            std::vector<float> pool_k(n_pool * 16u, -0.125f);
+            std::vector<llama_token> toks = { 101, 202, 303, 404, 505, 606 };
+
+            llama_kv_layer_view kv_v{ 1u, 1u, 32u, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+            llama_recurrent_layer_view rv{ 0u, static_cast<uint32_t>(r0.size()), static_cast<uint32_t>(s0.size()),
+                                           static_cast<uint32_t>(p0.size()), r0.data(), s0.data(), p0.data() };
+            llama_idx_layer_view iv{ 1u, 16u, 2u, n_pool, nullptr, ring_k.data(), pool_k.data() };
+            llama_hybrid_state_view hsv{ &kv_v, 1u, &rv, 1u, &iv, 1u, toks.data(), n_tok };
+            CHECK(llama_memory_seq_inject_hybrid_state(&himem, 0, 0, n_tok, &hsv) == 0,
+                  "inject seed hybrid_idx state for hydrated precheck test");
+
+            const size_t min_est_no_idx = mongrelkv_estimate_min_hydrated_snapshot_bytes(
+                    &himem, n_tok, &kv_v, 1u, nullptr, 0u, &rv, 1u);
+            const size_t min_est = mongrelkv_estimate_min_hydrated_snapshot_bytes(
+                    &himem, n_tok, &kv_v, 1u, &iv, 1u, &rv, 1u);
+            llama_memory_hydrated_snapshot * raw_ref = llama_memory_seq_capture_hydrated_snapshot(&himem, 0, 0, n_tok);
+            CHECK(raw_ref != nullptr, "reference hybrid_idx hydrated snapshot capture must succeed");
+            const size_t actual_nbytes = llama_memory_hydrated_snapshot_nbytes(raw_ref);
+            llama_memory_hydrated_snapshot_free(raw_ref);
+            CHECK(min_est > min_est_no_idx && min_est <= actual_nbytes,
+                  "hybrid_idx estimator must account for indexer bytes while remaining <= actual snapshot size");
+
+            const std::string sha = mongrelkv_sha256_hex("hidx_precheck", 13u);
+            const uint32_t    crc = mongrelkv_crc32("hidx_precheck", 13u);
+            mongrelkv_hydrated_cache tiny_c(min_est - 1u, 16u);
+            mongrelkv_hydrated_cache_key k{ "t1", sha, crc, 0, 0, "g", tiny_c.generation() };
+            bool skipped = false;
+            CHECK(!mongrelkv_try_cache_hydrated_snapshot(
+                    &himem, 0, 0, n_tok, 2u, min_est, "t1", sha, crc, k, &tiny_c, &skipped) &&
+                  skipped && tiny_c.entry_count() == 0u,
+                  "uncacheable hybrid_idx snapshot must skip before capture allocation/copy");
+
+            mongrelkv_hydrated_cache fit_c(actual_nbytes, 16u);
+            mongrelkv_hydrated_cache_key k2{ "t1", sha, crc, 0, 0, "g", fit_c.generation() };
+            bool skipped2 = false;
+            CHECK(mongrelkv_try_cache_hydrated_snapshot(
+                    &himem, 0, 0, n_tok, 2u, min_est, "t1", sha, crc, k2, &fit_c, &skipped2) &&
+                  !skipped2 && fit_c.entry_count() == 1u && fit_c.total_bytes() == actual_nbytes,
+                  "exact-fit hybrid_idx snapshot must not false-skip and must populate cache");
+        }
+
+        // 2. Default entry cap (64 entries, 2 GiB bytes): verify 32-page working set (Suite 7B)
+        // and full 64-page working set retain 100% residency with 0 evictions, and 65th triggers 1 eviction.
+        {
+            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+            m->hparams = {};
+            m->hparams.n_layer_all = 1;
+            m->hparams.n_embd_head_k_full = 32;
+            m->hparams.n_embd_head_v_full = 32;
+            m->hparams.n_head_arr.fill(1);
+            m->hparams.n_head_kv_arr.fill(1);
+            std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+            m->layers.resize(1);
+
+            llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, 16u, 1u, 0u, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+            std::vector<float> k0(4u * 32u, 0.5f), v0(4u * 32u, -0.5f);
+            llama_kv_layer_view lv{ 0u, 1u, 32u, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+            CHECK(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, 4u, &lv, 1u) == 0, "inject seed for 64-entry cap test");
+            llama_memory_hydrated_snapshot * raw_s = llama_memory_seq_capture_hydrated_snapshot(&kv, 0, 0, 4u);
+            CHECK(raw_s != nullptr, "capture small snapshot for 64-entry test");
+            std::shared_ptr<llama_memory_hydrated_snapshot> sp(raw_s, llama_memory_hydrated_snapshot_free);
+            const size_t snap_nb = llama_memory_hydrated_snapshot_nbytes(sp.get());
+
+            mongrelkv_hydrated_cache default_c; // defaults: 2 GiB, 64 entries
+            CHECK(default_c.max_entries() == 64u, "default hydrated cache max_entries must be 64");
+            const uint64_t gen = default_c.generation();
+
+            for (size_t i = 0u; i < 64u; ++i) {
+                const std::string tag = "ws_page_" + std::to_string(i);
+                const std::string sha = mongrelkv_sha256_hex(tag.data(), tag.size());
+                const uint32_t    crc = mongrelkv_crc32(tag.data(), tag.size());
+                mongrelkv_hydrated_cache_key k{ "t1", sha, crc, 0, 0, "geom", gen };
+                auto e = std::make_shared<mongrelkv_hydrated_cache_entry>();
+                e->tenant_id = "t1";
+                e->sha256    = sha;
+                e->crc32     = crc;
+                e->n_tokens  = 4u;
+                e->n_layers  = 1u;
+                e->nbytes    = snap_nb;
+                e->snapshot  = sp;
+                CHECK(default_c.insert(k, e), "insert entry within 64-entry default cap");
+            }
+            auto st64 = default_c.stats();
+            CHECK(st64.entries == 64u && st64.evictions == 0u,
+                  "64 entries must fit in default hydrated cache with 0 evictions (fixes working-set-32 thrashing)");
+            // Every one of the 32 (and 64) entries must hit!
+            for (size_t i = 0u; i < 32u; ++i) {
+                const std::string tag = "ws_page_" + std::to_string(i);
+                mongrelkv_hydrated_cache_key k{ "t1", mongrelkv_sha256_hex(tag.data(), tag.size()),
+                                                mongrelkv_crc32(tag.data(), tag.size()), 0, 0, "geom", gen };
+                CHECK(default_c.lookup(k) != nullptr, "working-set-32 entry must hit in 64-entry default cache");
+            }
+            // Inserting a 65th entry triggers exactly 1 eviction.
+            {
+                const std::string tag = "ws_page_64";
+                const std::string sha = mongrelkv_sha256_hex(tag.data(), tag.size());
+                const uint32_t    crc = mongrelkv_crc32(tag.data(), tag.size());
+                mongrelkv_hydrated_cache_key k{ "t1", sha, crc, 0, 0, "geom", gen };
+                auto e = std::make_shared<mongrelkv_hydrated_cache_entry>();
+                e->tenant_id = "t1"; e->sha256 = sha; e->crc32 = crc; e->n_tokens = 4u; e->n_layers = 1u; e->nbytes = snap_nb; e->snapshot = sp;
+                CHECK(default_c.insert(k, e), "65th insert must evict LRU and succeed");
+                auto st65 = default_c.stats();
+                CHECK(st65.entries == 64u && st65.evictions == 1u, "65th insert must trigger exactly 1 eviction");
+            }
+
+            // 3. Replacement with a LARGER entry on an existing key must evict other entries to preserve max_bytes_.
+            {
+                mongrelkv_hydrated_cache tight_c(snap_nb * 2u, 4u);
+                const uint64_t tg = tight_c.generation();
+                mongrelkv_hydrated_cache_key k1{ "t1", mongrelkv_sha256_hex("r1", 2u), 1u, 0, 0, "g", tg };
+                mongrelkv_hydrated_cache_key k2{ "t1", mongrelkv_sha256_hex("r2", 2u), 2u, 0, 0, "g", tg };
+                auto make_e = [&](size_t bytes) {
+                    auto e = std::make_shared<mongrelkv_hydrated_cache_entry>();
+                    e->tenant_id = "t1"; e->n_tokens = 4u; e->n_layers = 1u; e->nbytes = bytes; e->snapshot = sp;
+                    return e;
+                };
+                CHECK(tight_c.insert(k1, make_e(snap_nb)), "insert k1 (1x)");
+                CHECK(tight_c.insert(k2, make_e(snap_nb)), "insert k2 (1x)");
+                CHECK(tight_c.total_bytes() == snap_nb * 2u && tight_c.entry_count() == 2u, "2x bytes resident");
+                // Replace k1 with a 2x-byte entry -> must evict k2 so total_bytes_ never exceeds max_bytes_!
+                CHECK(tight_c.insert(k1, make_e(snap_nb * 2u)), "larger replacement of k1 must succeed after evicting k2");
+                CHECK(tight_c.total_bytes() == snap_nb * 2u && tight_c.entry_count() == 1u &&
+                      tight_c.contains(k1) && !tight_c.contains(k2),
+                      "larger replacement must preserve max_bytes_ cap by evicting LRU");
+            }
+        }
+    }
+    llama_backend_free();
+}
+
+static void test_fused_group32_q8_0_mhsp_chsp_parity() {
+    // 1. Adversarial + randomized bit-exact parity across sim_bits = {0, 4, 8} and kv_type = {Q8_0, F16}:
+    //    Two-pass reference (mongrelkv_quantize_group32_inplace + scalar wire encode)
+    //    vs Fused scalar (force_scalar=true)
+    //    vs Fused default/AVX2 (force_scalar=false).
+    {
+        std::vector<float> blocks;
+        auto push_block = [&](const std::array<float, 32> & blk) {
+            blocks.insert(blocks.end(), blk.begin(), blk.end());
+        };
+
+        // Block 0: all +0.0f / -0.0f mix
+        {
+            std::array<float, 32> b{};
+            for (size_t j = 0; j < 32u; ++j) {
+                b[j] = (j & 1u) ? -0.0f : 0.0f;
+            }
+            push_block(b);
+        }
+        // Block 1: sub-1e-8f values (hits max(amax, 1e-8f) floor and Q8_0 subnormal / all-zero any_nz=false rule)
+        {
+            std::array<float, 32> b{};
+            for (size_t j = 0; j < 32u; ++j) {
+                const float sign = (j & 1u) ? -1.0f : 1.0f;
+                b[j] = sign * (1e-10f * static_cast<float>(j + 1u));
+            }
+            push_block(b);
+        }
+        // Block 2: subnormal FP16 scale boundary (amax in [1e-7, 1e-5], hits sb=0x0001u clamp)
+        {
+            std::array<float, 32> b{};
+            for (size_t j = 0; j < 32u; ++j) {
+                b[j] = ((j & 1u) ? -1.0f : 1.0f) * (3e-7f * static_cast<float>(j));
+            }
+            push_block(b);
+        }
+        // Block 3: exact half-integer rounding ties for 4-bit (qmax=7) and +/- 1 ULP neighbors
+        for (float base_scale : { 1.0f, 0.7f, 1.3f, 3.14159265f, 13.7f }) {
+            std::array<float, 32> b{};
+            b[0] = 7.0f * base_scale;
+            b[1] = -7.0f * base_scale;
+            const float ties[14] = {
+                0.5f, -0.5f, 1.5f, -1.5f, 2.5f, -2.5f, 3.5f,
+                -3.5f, 4.5f, -4.5f, 5.5f, -5.5f, 6.5f, -6.5f
+            };
+            for (size_t j = 0; j < 14u; ++j) {
+                b[2u + j] = ties[j] * base_scale;
+            }
+            b[16] = std::nextafter(-0.5f, 0.0f) * base_scale;
+            b[17] = std::nextafter(-0.5f, -1.0f) * base_scale;
+            b[18] = std::nextafter(0.5f, 0.0f) * base_scale;
+            b[19] = std::nextafter(0.5f, 1.0f) * base_scale;
+            b[20] = std::nextafter(-1.5f, -1.0f) * base_scale;
+            b[21] = std::nextafter(-1.5f, -2.0f) * base_scale;
+            b[22] = std::nextafter(1.5f, 1.0f) * base_scale;
+            b[23] = std::nextafter(1.5f, 2.0f) * base_scale;
+            for (size_t j = 24u; j < 32u; ++j) {
+                b[j] = (static_cast<float>(j) - 27.5f) * 0.25f * base_scale;
+            }
+            push_block(b);
+        }
+        // Block 4: exact half-integer ties for 8-bit (qmax=127)
+        for (float base_scale : { 1.0f, 0.37f, 2.7182818f }) {
+            std::array<float, 32> b{};
+            b[0] = 127.0f * base_scale;
+            b[1] = -127.0f * base_scale;
+            for (size_t j = 2u; j < 32u; ++j) {
+                const float k = static_cast<float>(static_cast<int>(j) - 16) + 0.5f;
+                b[j] = k * base_scale;
+            }
+            push_block(b);
+        }
+        // Block 5: near FP16 max value (valid for Q8_0 scale = amax/127 <= 65504, and valid for F16 < 65504)
+        {
+            std::array<float, 32> b{};
+            b[0] = 65000.0f;
+            b[1] = -65000.0f;
+            for (size_t j = 2u; j < 32u; ++j) {
+                b[j] = (static_cast<float>(j) - 16.0f) * 1000.0f;
+            }
+            push_block(b);
+        }
+        // Blocks 6..4095: deterministic pseudo-random diverse scales (tiny to large)
+        uint64_t rng = 0x9E3779B97F4A7C15ULL;
+        auto next_u32 = [&]() -> uint32_t {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32);
+        };
+        for (size_t blk = 0; blk < 4096u; ++blk) {
+            std::array<float, 32> b{};
+            const int exp_pick = static_cast<int>(next_u32() % 11u) - 6; // 1e-6 .. 1e4
+            const float mag = std::pow(10.0f, static_cast<float>(exp_pick));
+            for (size_t j = 0; j < 32u; ++j) {
+                const float u = static_cast<float>(static_cast<int32_t>(next_u32())) / 2147483648.0f;
+                b[j] = u * mag;
+            }
+            push_block(b);
+        }
+
+        const size_t n_elems  = blocks.size();
+        const size_t n_blocks = n_elems / 32u;
+
+        for (mongrelkv_hybrid_kv_type kv_t : { MONGRELKV_HYBRID_KV_Q8_0, MONGRELKV_HYBRID_KV_F16 }) {
+            const size_t wire_bytes = (kv_t == MONGRELKV_HYBRID_KV_Q8_0) ? (n_blocks * 34u) : (n_elems * 2u);
+            for (uint8_t sb : { uint8_t{0}, uint8_t{4}, uint8_t{8} }) {
+                std::vector<float> ref_in = blocks;
+                std::string err;
+                if (sb != 0u) {
+                    CHECK(mongrelkv_quantize_group32_inplace(ref_in.data(), n_elems, 128u, sb, err),
+                          "reference group32 inplace must succeed");
+                }
+                std::vector<uint8_t> ref_out(wire_bytes, 0xA5u);
+                CHECK(mongrelkv_encode_hybrid_kv_fused(
+                        ref_in.data(), n_elems, 128u, kv_t, /*sim_bits=*/0u, ref_out.data(), "ref", err, /*force_scalar=*/true),
+                      "reference scalar wire encode must succeed");
+
+                std::vector<float> src_copy = blocks;
+                std::vector<uint8_t> fused_scalar(wire_bytes, 0x5Au);
+                std::vector<uint8_t> fused_fast(wire_bytes, 0x3Cu);
+                CHECK(mongrelkv_encode_hybrid_kv_fused(
+                        src_copy.data(), n_elems, 128u, kv_t, sb, fused_scalar.data(), "fused_s", err, /*force_scalar=*/true),
+                      "fused scalar encode must succeed");
+                CHECK(mongrelkv_encode_hybrid_kv_fused(
+                        src_copy.data(), n_elems, 128u, kv_t, sb, fused_fast.data(), "fused_v", err, /*force_scalar=*/false),
+                      "fused AVX2/default encode must succeed");
+
+                CHECK(src_copy == blocks, "fused encoder must never mutate caller src buffer");
+                CHECK(fused_scalar == ref_out, "fused scalar output must be 100% bit-exact vs two-pass reference");
+                CHECK(fused_fast == ref_out, "fused AVX2/default output must be 100% bit-exact vs two-pass reference");
+                CHECK(mongrelkv_sha256_hex(fused_fast.data(), fused_fast.size()) ==
+                      mongrelkv_sha256_hex(ref_out.data(), ref_out.size()),
+                      "fused encoder SHA-256 must match two-pass reference exactly");
+            }
+        }
+
+        // Large valid Q8_0 scale near FP16 max (amax = 8.3e6 -> amax/127 = 65354 <= 65504) vs overflow (8.4e6 -> Inf)
+        for (uint8_t sb : { uint8_t{0}, uint8_t{4}, uint8_t{8} }) {
+            std::array<float, 32> ok_blk{};
+            ok_blk[0] = 8.3e6f;
+            ok_blk[1] = -4.15e6f;
+            std::vector<float> ref_in(ok_blk.begin(), ok_blk.end());
+            std::string err;
+            if (sb != 0u) {
+                CHECK(mongrelkv_quantize_group32_inplace(ref_in.data(), 32u, 32u, sb, err), "near-max ref sim");
+            }
+            std::array<uint8_t, 34> ref_o{}, fs_o{}, fv_o{};
+            CHECK(mongrelkv_encode_hybrid_kv_fused(ref_in.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, 0u, ref_o.data(), "ok", err, true), "near-max ref");
+            CHECK(mongrelkv_encode_hybrid_kv_fused(ok_blk.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, sb, fs_o.data(), "ok", err, true), "near-max fs");
+            CHECK(mongrelkv_encode_hybrid_kv_fused(ok_blk.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, sb, fv_o.data(), "ok", err, false), "near-max fv");
+            CHECK(fs_o == ref_o && fv_o == ref_o, "near-FP16-max Q8_0 block must match bit-for-bit");
+
+            // Overflow scale (8.4e6 / 127 > 65504) and FLT_MAX must fail closed identically on scalar & AVX2
+            for (float bad_val : { 8.4e6f, std::numeric_limits<float>::max() }) {
+                std::array<float, 32> ov_blk{};
+                ov_blk[0] = bad_val;
+                CHECK(!mongrelkv_encode_hybrid_kv_fused(ov_blk.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, sb, fs_o.data(), "ov", err, true),
+                      "overflow Q8_0 scale must fail closed (scalar)");
+                CHECK(!mongrelkv_encode_hybrid_kv_fused(ov_blk.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, sb, fv_o.data(), "ov", err, false),
+                      "overflow Q8_0 scale must fail closed (AVX2/default)");
+            }
+        }
+
+        // Non-finite fail-closed across every AVX2 8-lane vector (lanes 0, 7, 15, 24, 31)
+        const float bad_floats[4] = {
+            std::numeric_limits<float>::quiet_NaN(),
+            -std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity()
+        };
+        for (size_t lane : { size_t{0}, size_t{7}, size_t{15}, size_t{24}, size_t{31} }) {
+            for (float bv : bad_floats) {
+                for (uint8_t sb : { uint8_t{0}, uint8_t{4}, uint8_t{8} }) {
+                    std::array<float, 32> nf_blk{};
+                    nf_blk[lane] = bv;
+                    std::array<uint8_t, 34> out_b{};
+                    std::string err;
+                    CHECK(!mongrelkv_encode_hybrid_kv_fused(nf_blk.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, sb, out_b.data(), "nf", err, true),
+                          "non-finite input must fail closed (scalar)");
+                    CHECK(!mongrelkv_encode_hybrid_kv_fused(nf_blk.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, sb, out_b.data(), "nf", err, false),
+                          "non-finite input must fail closed (AVX2/default)");
+                }
+            }
+        }
+
+        // Invalid argument fail-closed checks
+        {
+            std::array<float, 32> z{};
+            std::array<uint8_t, 34> out_b{};
+            std::string err;
+            CHECK(!mongrelkv_encode_hybrid_kv_fused(z.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, 3u, out_b.data(), "bad", err), "sim_bits=3 rejected");
+            CHECK(!mongrelkv_encode_hybrid_kv_fused(z.data(), 32u, 48u, MONGRELKV_HYBRID_KV_Q8_0, 4u, out_b.data(), "bad", err), "unaligned head_dim rejected");
+            CHECK(!mongrelkv_encode_hybrid_kv_fused(z.data(), 16u, 32u, MONGRELKV_HYBRID_KV_Q8_0, 4u, out_b.data(), "bad", err), "unaligned n_elems rejected");
+            CHECK(!mongrelkv_encode_hybrid_kv_fused(nullptr, 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, 4u, out_b.data(), "bad", err), "null src rejected");
+            CHECK(!mongrelkv_encode_hybrid_kv_fused(z.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, 4u, nullptr, "bad", err), "null dst rejected");
+            CHECK(mongrelkv_encode_hybrid_kv_fused(nullptr, 0u, 32u, MONGRELKV_HYBRID_KV_Q8_0, 4u, nullptr, "empty", err), "0-elem valid sim_bits accepted");
+            CHECK(!mongrelkv_encode_hybrid_kv_fused(nullptr, 0u, 32u, MONGRELKV_HYBRID_KV_Q8_0, 5u, nullptr, "empty", err), "0-elem invalid sim_bits rejected");
+        }
+    }
+
+    // 2. Full MHSP multi-chunk end-to-end bit-exact SHA-256 parity (two-pass vs fused K4/V8 + layer-35 Q8)
+    {
+        const uint32_t n_pos      = 1280u; // 1280 * 2 * 64 = 163840 elems > 131072 chunk size -> exercises multi-chunk parallel split!
+        const uint32_t n_kv_heads = 2u;
+        const uint32_t head_dim   = 64u;
+        const size_t   kv_elems   = static_cast<size_t>(n_pos) * n_kv_heads * head_dim;
+        const uint32_t n_layers   = 36u;   // layer 35 tests the Q8 K exception while layer 3 tests K4/V8
+
+        mongrelkv_mhsp_encode_input inp;
+        inp.rec_quant              = MONGRELKV_REC_INT8_G32;
+        inp.envelope.n_pos         = n_pos;
+        inp.envelope.tmax          = n_pos;
+        inp.header.hidden          = 64u;
+        inp.header.n_layers        = n_layers;
+        inp.header.n_qsa           = 2u;
+        inp.header.n_gdn           = n_layers - 2u;
+        inp.header.n_kv_heads      = n_kv_heads;
+        inp.header.head_dim        = head_dim;
+        inp.header.idx_hd          = 32u;
+        inp.header.idx_kpool       = 8u;
+        inp.header.ple_index       = 0u;
+        inp.header.hc              = 1u;
+        inp.header.gdn_nk          = 2u;
+        inp.header.gdn_nv          = 4u;
+        inp.header.gdn_dk          = 8u;
+        inp.header.gdn_dv          = 8u;
+        inp.header.gdn_dconv       = 4u;
+        inp.header.ple_conv_k      = 2u;
+        inp.header.ple_ngram       = 1u;
+        inp.header.vocab           = 1000u;
+        inp.header.kv_type         = MONGRELKV_HYBRID_KV_Q8_0;
+        inp.ple_conv_f32.assign(64u, 0.125f);
+        inp.last_h_nextn_f32.assign(64u, -0.25f);
+        inp.tok_hist.resize(n_pos);
+        for (uint32_t i = 0; i < n_pos; ++i) {
+            inp.tok_hist[i] = static_cast<int32_t>(i % 997u);
+        }
+
+        const size_t conv_el  = 3u * (2u * 8u + 2u * 8u + 4u * 8u);
+        const size_t state_el = 4u * 8u * 8u;
+        const size_t ring_el  = 64u * 32u;
+        const size_t pool_el  = (n_pos / 8u) * 32u;
+        inp.layers.resize(n_layers);
+        for (uint32_t il = 0; il < n_layers; ++il) {
+            auto & le = inp.layers[il];
+            le.row.layer_id = static_cast<uint16_t>(il);
+            if (il == 3u || il == 35u) {
+                le.row.layer_type  = MONGRELKV_MHSP_LAYER_QSA;
+                le.row.presence    = MONGRELKV_MHSP_PRESENCE_KV | MONGRELKV_MHSP_PRESENCE_INDEXER;
+                le.row.pool_stride = 8u;
+                le.row.n_pool      = n_pos / 8u;
+                le.k_f32.resize(kv_elems);
+                le.v_f32.resize(kv_elems);
+                for (size_t j = 0; j < kv_elems; ++j) {
+                    le.k_f32[j] = std::sin(static_cast<float>(j + il * 17u) * 0.013f) * 4.5f;
+                    le.v_f32[j] = std::cos(static_cast<float>(j + il * 29u) * 0.017f) * 3.25f;
+                }
+                le.idx_ring_f32.assign(ring_el, 0.0625f);
+                le.idx_pooled_f32.assign(pool_el, -0.0625f);
+            } else {
+                le.row.layer_type  = MONGRELKV_MHSP_LAYER_GDN;
+                le.row.presence    = MONGRELKV_MHSP_PRESENCE_CONV | MONGRELKV_MHSP_PRESENCE_GDN;
+                le.row.pool_stride = 1u;
+                le.row.n_pool      = n_pos;
+                le.gdn_conv_f32.assign(conv_el, 0.1f * static_cast<float>(il % 5u));
+                le.gdn_state_f32.assign(state_el, -0.2f * static_cast<float>((il % 7u) + 1u));
+            }
+        }
+
+        // Two-pass reference
+        mongrelkv_mhsp_encode_input ref_inp = inp;
+        std::string err;
+        CHECK(mongrelkv_quantize_group32_inplace(ref_inp.layers[3].k_f32.data(),  kv_elems, head_dim, 4, err), "ref L3 K4");
+        CHECK(mongrelkv_quantize_group32_inplace(ref_inp.layers[3].v_f32.data(),  kv_elems, head_dim, 8, err), "ref L3 V8");
+        CHECK(mongrelkv_quantize_group32_inplace(ref_inp.layers[35].k_f32.data(), kv_elems, head_dim, 8, err), "ref L35 K8");
+        CHECK(mongrelkv_quantize_group32_inplace(ref_inp.layers[35].v_f32.data(), kv_elems, head_dim, 8, err), "ref L35 V8");
+        std::vector<uint8_t> ref_blob;
+        CHECK(mongrelkv_mhsp_encode(ref_inp, ref_blob, err), "two-pass MHSP encode must succeed");
+
+        // Fused single-pass (sim_bits set directly on QSA layers)
+        mongrelkv_mhsp_encode_input fused_inp = inp;
+        fused_inp.layers[3].k_sim_bits  = 4u;
+        fused_inp.layers[3].v_sim_bits  = 8u;
+        fused_inp.layers[35].k_sim_bits = 8u;
+        fused_inp.layers[35].v_sim_bits = 8u;
+        std::vector<uint8_t> fused_blob;
+        CHECK(mongrelkv_mhsp_encode(fused_inp, fused_blob, err), "fused MHSP encode must succeed");
+
+        CHECK(fused_blob.size() == ref_blob.size() && fused_blob == ref_blob,
+              "fused MHSP encoded blob must be 100% byte-identical to two-pass reference");
+        CHECK(mongrelkv_sha256_hex(fused_blob.data(), fused_blob.size()) ==
+              mongrelkv_sha256_hex(ref_blob.data(), ref_blob.size()),
+              "fused MHSP SHA-256 must match two-pass reference exactly");
+        CHECK(fused_inp.layers[3].k_f32 == inp.layers[3].k_f32 &&
+              fused_inp.layers[35].v_f32 == inp.layers[35].v_f32,
+              "fused MHSP encode must leave input FP32 tensors unmodified");
+
+        // Negative checks on MHSP sim_bits
+        {
+            mongrelkv_mhsp_encode_input bad = fused_inp;
+            bad.layers[0].k_sim_bits = 4u; // layer 0 is GDN (non-KV)
+            std::vector<uint8_t> out;
+            CHECK(!mongrelkv_mhsp_encode(bad, out, err) && out.empty(), "sim_bits on GDN layer must fail closed");
+        }
+        {
+            mongrelkv_mhsp_encode_input bad = fused_inp;
+            bad.layers[3].k_sim_bits = 3u;
+            std::vector<uint8_t> out;
+            CHECK(!mongrelkv_mhsp_encode(bad, out, err) && out.empty(), "unsupported MHSP sim_bits=3 must fail closed");
+        }
+    }
+
+    // 3. Full CHSP multi-chunk end-to-end bit-exact SHA-256 parity (two-pass vs fused K8/V4 + L5 K4/V8)
+    {
+        const uint32_t n_pos      = 1280u; // 163840 elems > 131072 chunk size -> exercises parallel chunk split!
+        const uint32_t n_kv_heads = 2u;
+        const uint32_t head_dim   = 64u;
+        const size_t   kv_elems   = static_cast<size_t>(n_pos) * n_kv_heads * head_dim;
+
+        mongrelkv_chsp_encode_input cinp;
+        cinp.rec_quant                 = MONGRELKV_REC_INT8_G32;
+        cinp.envelope.n_pos            = n_pos;
+        cinp.envelope.tmax             = n_pos;
+        cinp.header.hidden             = 64u;
+        cinp.header.n_mamba            = 2u;
+        cinp.header.n_attn             = 2u;
+        cinp.header.n_heads            = 4u;
+        cinp.header.n_kv_heads         = n_kv_heads;
+        cinp.header.head_dim           = head_dim;
+        cinp.header.rope_dim           = 0u;
+        cinp.header.ssm_conv_kernel    = 4u;
+        cinp.header.ssm_inner_size     = 64u;
+        cinp.header.ssm_n_groups       = 2u;
+        cinp.header.ssm_state_size     = 16u;
+        cinp.header.ssm_n_heads        = 4u;
+        cinp.header.ssm_head_dim       = 16u;
+        cinp.header.kv_type            = MONGRELKV_HYBRID_KV_Q8_0;
+        cinp.header.last_hidden_valid  = 1u;
+        cinp.header.position_contract  = "pure_nope";
+        cinp.header.layer_pattern      = "MAMA";
+
+        const size_t conv_el = 3u * (64u + 2u * 2u * 16u);
+        const size_t ssm_el  = 4u * 16u * 16u;
+        cinp.mamba_conv_f32.assign(2u, std::vector<float>(conv_el, 0.25f));
+        cinp.mamba_ssm_f32.assign(2u,  std::vector<float>(ssm_el, -0.375f));
+        cinp.last_hidden_f32.assign(64u, 0.5f);
+        cinp.attn_k_f32.resize(2u, std::vector<float>(kv_elems));
+        cinp.attn_v_f32.resize(2u, std::vector<float>(kv_elems));
+        for (size_t a = 0; a < 2u; ++a) {
+            for (size_t j = 0; j < kv_elems; ++j) {
+                cinp.attn_k_f32[a][j] = std::sin(static_cast<float>(j + a * 31u) * 0.011f) * 2.5f;
+                cinp.attn_v_f32[a][j] = std::cos(static_cast<float>(j + a * 19u) * 0.019f) * 5.0f;
+            }
+        }
+
+        // Two-pass reference
+        mongrelkv_chsp_encode_input ref_c = cinp;
+        std::string err;
+        CHECK(mongrelkv_quantize_group32_inplace(ref_c.attn_k_f32[0].data(), kv_elems, head_dim, 4, err), "chsp ref A0 K4");
+        CHECK(mongrelkv_quantize_group32_inplace(ref_c.attn_v_f32[0].data(), kv_elems, head_dim, 8, err), "chsp ref A0 V8");
+        CHECK(mongrelkv_quantize_group32_inplace(ref_c.attn_k_f32[1].data(), kv_elems, head_dim, 8, err), "chsp ref A1 K8");
+        CHECK(mongrelkv_quantize_group32_inplace(ref_c.attn_v_f32[1].data(), kv_elems, head_dim, 4, err), "chsp ref A1 V4");
+        std::vector<uint8_t> ref_blob;
+        CHECK(mongrelkv_chsp_encode(ref_c, ref_blob, err), "two-pass CHSP encode must succeed");
+
+        // Fused single-pass
+        mongrelkv_chsp_encode_input fused_c = cinp;
+        fused_c.attn_k_sim_bits = { 4u, 8u };
+        fused_c.attn_v_sim_bits = { 8u, 4u };
+        std::vector<uint8_t> fused_blob;
+        CHECK(mongrelkv_chsp_encode(fused_c, fused_blob, err), "fused CHSP encode must succeed");
+
+        CHECK(fused_blob.size() == ref_blob.size() && fused_blob == ref_blob,
+              "fused CHSP encoded blob must be 100% byte-identical to two-pass reference");
+        CHECK(mongrelkv_sha256_hex(fused_blob.data(), fused_blob.size()) ==
+              mongrelkv_sha256_hex(ref_blob.data(), ref_blob.size()),
+              "fused CHSP SHA-256 must match two-pass reference exactly");
+
+        // Negative checks on CHSP sim_bits
+        {
+            mongrelkv_chsp_encode_input bad = fused_c;
+            bad.attn_k_sim_bits = { 4u }; // mismatched count
+            std::vector<uint8_t> out;
+            CHECK(!mongrelkv_chsp_encode(bad, out, err) && out.empty(), "mismatched CHSP sim_bits count must fail closed");
+        }
+        {
+            mongrelkv_chsp_encode_input bad = fused_c;
+            bad.attn_v_sim_bits = { 8u, 6u };
+            std::vector<uint8_t> out;
+            CHECK(!mongrelkv_chsp_encode(bad, out, err) && out.empty(), "unsupported CHSP sim_bits=6 must fail closed");
+        }
+    }
+}
+
+static void test_capture_workspace_reuse_and_byte_buf_encoders() {
+    llama_backend_init();
+
+    // RAII guard restoring capture workspace pool override & retiring pools on scope exit.
+    struct pool_reset_guard {
+        ~pool_reset_guard() {
+            mongrelkv_set_capture_workspace_pool_bytes_override(-1);
+            mongrelkv_release_capture_workspace_pool();
+            mongrelkv_release_io_blob_pool();
+        }
+    } pool_guard;
+
+    // Isolate positive reuse tests from ambient LLAMA_MONGRELKV_CAPTURE_WORKSPACE_BYTES env var.
+    constexpr int64_t k_test_pool_budget = 64LL * 1024LL * 1024LL;
+    mongrelkv_set_capture_workspace_pool_bytes_override(k_test_pool_budget);
+    mongrelkv_release_capture_workspace_pool();
+    mongrelkv_release_io_blob_pool();
+
+    // 0. Strict base-10 env parser & configurable hard ceiling (> 2 GiB on 64-bit, e.g. 2.26 GiB Qwen3 8K)
+    {
+        constexpr size_t k_def   = 128u * 1024u * 1024u;
+        constexpr size_t k_cap32 = 256u * 1024u * 1024u;
+        CHECK(mongrelkv_parse_capture_workspace_bytes_env(nullptr, k_def, k_cap32) == k_def, "null env -> default");
+        CHECK(mongrelkv_parse_capture_workspace_bytes_env("", k_def, k_cap32) == k_def, "empty env -> default");
+        CHECK(mongrelkv_parse_capture_workspace_bytes_env("0", k_def, k_cap32) == 0u, "0 disables pool");
+        CHECK(mongrelkv_parse_capture_workspace_bytes_env("0000", k_def, k_cap32) == 0u, "0000 disables pool");
+        CHECK(mongrelkv_parse_capture_workspace_bytes_env("+123", k_def, k_cap32) == k_def, "+123 rejected");
+        CHECK(mongrelkv_parse_capture_workspace_bytes_env("-123", k_def, k_cap32) == k_def, "-123 rejected");
+        CHECK(mongrelkv_parse_capture_workspace_bytes_env(" 123", k_def, k_cap32) == k_def, "leading space rejected");
+        CHECK(mongrelkv_parse_capture_workspace_bytes_env("123 ", k_def, k_cap32) == k_def, "trailing space rejected");
+        CHECK(mongrelkv_parse_capture_workspace_bytes_env("123x", k_def, k_cap32) == k_def, "trailing suffix rejected");
+        CHECK(mongrelkv_parse_capture_workspace_bytes_env("0x10", k_def, k_cap32) == k_def, "hex rejected");
+        CHECK(mongrelkv_parse_capture_workspace_bytes_env("99999999999999999999999", k_def, k_cap32) == k_cap32,
+              "oversized valid decimal saturates to 32-bit hard_cap");
+        CHECK(mongrelkv_parse_capture_workspace_bytes_env("99999999999999999999999a", k_def, k_cap32) == k_def,
+              "oversized decimal with trailing invalid char falls back to default");
+        if (sizeof(size_t) >= 8) {
+            constexpr size_t k_cap64 = static_cast<size_t>(8192ULL * 1024ULL * 1024ULL);
+            const size_t qwen3_8k = static_cast<size_t>(2500000000ULL);
+            CHECK(mongrelkv_parse_capture_workspace_bytes_env("2500000000", k_def, k_cap64) == qwen3_8k,
+                  "2.5 GB (> 2 GiB) Qwen3 8K workspace budget accepted on 64-bit");
+            CHECK(mongrelkv_parse_capture_workspace_bytes_env("99999999999999999999999", k_def, k_cap64) == k_cap64,
+                  "oversized valid decimal saturates to 64-bit hard_cap (8 GiB)");
+            mongrelkv_set_capture_workspace_pool_bytes_override(static_cast<int64_t>(3ULL * 1024ULL * 1024ULL * 1024ULL));
+            CHECK(mongrelkv_capture_workspace_pool_budget_bytes() == static_cast<size_t>(3ULL * 1024ULL * 1024ULL * 1024ULL),
+                  "configurable override > 2 GiB (3 GiB) must not be clamped to 2 GiB on 64-bit");
+            mongrelkv_set_capture_workspace_pool_bytes_override(static_cast<int64_t>(16ULL * 1024ULL * 1024ULL * 1024ULL));
+            CHECK(mongrelkv_capture_workspace_pool_budget_bytes() == MONGRELKV_HARD_MAX_DECODED_BYTES,
+                  "configurable override > 8 GiB must clamp to MONGRELKV_HARD_MAX_DECODED_BYTES");
+            mongrelkv_set_capture_workspace_pool_bytes_override(k_test_pool_budget);
+        }
+    }
+
+    // 1. Direct mongrelkv_byte_buf vs std::vector<uint8_t> bit-exact SHA-256 parity + sentinel-poisoned reuse
+    //    + fail-closed empty cleanup across all three encoders (MKKV v2, CHSP, MHSP).
+    {
+        // 1a. MKKV v2 (> 1 MiB wire output to exercise io_blob_pool reuse on mongrelkv_byte_buf!)
+        const uint16_t n_h   = 2u;
+        const uint16_t hd    = 128u;
+        const uint32_t n_tok = 2560u; // 2560 * 2 * 128 = 655360 elems/plane -> ~2.5 MiB wire for 2 layers INT8!
+        const size_t   el    = static_cast<size_t>(n_tok) * n_h * hd;
+        std::vector<float> k0(el), v0(el), k1(el), v1(el);
+        for (size_t i = 0; i < el; ++i) {
+            k0[i] = std::sin(static_cast<float>(i & 4095u) * 0.011f) * 2.5f;
+            v0[i] = std::cos(static_cast<float>(i & 4095u) * 0.013f) * 1.75f;
+            k1[i] = std::sin(static_cast<float>(i & 4095u) * 0.017f) * 3.0f;
+            v1[i] = std::cos(static_cast<float>(i & 4095u) * 0.019f) * 2.25f;
+        }
+        std::vector<mongrelkv_layer_encode_input> enc = {
+            { 0u, hd, MONGRELKV_QUANT_INT8_G32, k0.data(), v0.data() },
+            { 1u, hd, MONGRELKV_QUANT_INT4_G32, k1.data(), v1.data() },
+        };
+        std::vector<uint8_t> vec_fresh;
+        std::vector<uint8_t> vec_reused(4u * 1024u * 1024u, 0xAAu); // pre-poisoned larger vector
+        mongrelkv_byte_buf   bb_fresh;
+        mongrelkv_byte_buf   bb_reused;
+        std::string err;
+
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, n_h, n_tok, enc, vec_fresh, err), err.c_str());
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, n_h, n_tok, enc, vec_reused, err), err.c_str());
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, n_h, n_tok, enc, bb_fresh, err), err.c_str());
+        // Reuse bb_fresh -> recycle into io_blob_pool -> re-encode into bb_reused
+        bb_reused = std::move(bb_fresh);
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, n_h, n_tok, enc, bb_reused, err), err.c_str());
+
+        CHECK(vec_reused == vec_fresh, "pre-poisoned std::vector<uint8_t> MKKV encode must match fresh bit-for-bit");
+        CHECK(bb_reused.size() == vec_fresh.size() &&
+              std::memcmp(bb_reused.data(), vec_fresh.data(), vec_fresh.size()) == 0,
+              "mongrelkv_byte_buf MKKV encode must match std::vector<uint8_t> bit-for-bit");
+        CHECK(mongrelkv_sha256_hex(bb_reused.data(), bb_reused.size()) ==
+              mongrelkv_sha256_hex(vec_fresh.data(), vec_fresh.size()),
+              "mongrelkv_byte_buf MKKV SHA-256 must match exactly");
+
+        // Error path must clear BOTH pre-populated vector and pre-populated byte_buf!
+        std::vector<float> bad_k = k0;
+        bad_k[el - 1u] = std::numeric_limits<float>::quiet_NaN();
+        enc[0].k_f32 = bad_k.data();
+        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, n_h, n_tok, enc, vec_reused, err) && vec_reused.empty(),
+              "MKKV encode failure must clear pre-populated std::vector<uint8_t>");
+        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, n_h, n_tok, enc, bb_reused, err) && bb_reused.empty(),
+              "MKKV encode failure must clear pre-populated mongrelkv_byte_buf");
+
+        // 1b. MHSP mongrelkv_byte_buf vs std::vector<uint8_t> parity + fail-closed cleanup
+        mongrelkv_mhsp_encode_input minp;
+        minp.rec_quant              = MONGRELKV_REC_INT8_G32;
+        minp.envelope.n_pos         = 256u;
+        minp.envelope.tmax          = 256u;
+        minp.header.hidden          = 64u;
+        minp.header.n_layers        = 2u;
+        minp.header.n_qsa           = 1u;
+        minp.header.n_gdn           = 1u;
+        minp.header.n_kv_heads      = 2u;
+        minp.header.head_dim        = 64u;
+        minp.header.idx_hd          = 32u;
+        minp.header.idx_kpool       = 8u;
+        minp.header.ple_index       = 0u;
+        minp.header.hc              = 1u;
+        minp.header.gdn_nk          = 2u;
+        minp.header.gdn_nv          = 4u;
+        minp.header.gdn_dk          = 8u;
+        minp.header.gdn_dv          = 8u;
+        minp.header.gdn_dconv       = 4u;
+        minp.header.ple_conv_k      = 2u;
+        minp.header.ple_ngram       = 1u;
+        minp.header.vocab           = 1000u;
+        minp.header.kv_type         = MONGRELKV_HYBRID_KV_Q8_0;
+        minp.ple_conv_f32.assign(64u, 0.25f);
+        minp.last_h_nextn_f32.assign(64u, -0.125f);
+        minp.tok_hist.assign(256u, 7);
+        minp.layers.resize(2u);
+        minp.layers[0].row = { 0u, MONGRELKV_MHSP_LAYER_GDN, MONGRELKV_MHSP_PRESENCE_CONV | MONGRELKV_MHSP_PRESENCE_GDN, 1u, 256u, 0u };
+        minp.layers[0].gdn_conv_f32.assign(3u * (16u + 16u + 32u), 0.1f);
+        minp.layers[0].gdn_state_f32.assign(4u * 8u * 8u, -0.2f);
+        minp.layers[1].row = { 1u, MONGRELKV_MHSP_LAYER_QSA, MONGRELKV_MHSP_PRESENCE_KV | MONGRELKV_MHSP_PRESENCE_INDEXER, 8u, 32u, 0u };
+        minp.layers[1].k_f32.assign(256u * 2u * 64u, 0.75f);
+        minp.layers[1].v_f32.assign(256u * 2u * 64u, -0.5f);
+        minp.layers[1].idx_ring_f32.assign(64u * 32u, 0.125f);
+        minp.layers[1].idx_pooled_f32.assign(32u * 32u, -0.125f);
+        minp.layers[1].k_sim_bits = 4u;
+        minp.layers[1].v_sim_bits = 8u;
+
+        std::vector<uint8_t> mvec(1024u * 1024u, 0xCCu);
+        mongrelkv_byte_buf   mbb;
+        CHECK(mongrelkv_mhsp_encode(minp, mvec, err), err.c_str());
+        CHECK(mongrelkv_mhsp_encode(minp, mbb, err), err.c_str());
+        CHECK(mbb.size() == mvec.size() && std::memcmp(mbb.data(), mvec.data(), mvec.size()) == 0,
+              "mongrelkv_byte_buf MHSP encode must match std::vector<uint8_t> bit-for-bit");
+        minp.tok_hist[0] = 99999; // out of vocab
+        CHECK(!mongrelkv_mhsp_encode(minp, mvec, err) && mvec.empty(), "MHSP encode failure must clear vector");
+        CHECK(!mongrelkv_mhsp_encode(minp, mbb, err) && mbb.empty(), "MHSP encode failure must clear byte_buf");
+    }
+
+    // 2. End-to-end mongrelkv_extract_from_memory() MKKV GQA (>= 1 MiB FP32 slab):
+    //    verify workspace reuse, budget bounds, disable (0), retire(), and multi-thread race freedom!
+    {
+        const uint32_t n_layers   = 4u;
+        const uint32_t n_kv_heads = 2u;
+        const uint32_t head_dim   = 128u;
+        const uint32_t n_tokens   = 512u; // 4 * 2 * 512 * 2 * 128 * 4 = 4 MiB FP32 workspace slab!
+        const size_t   elems      = static_cast<size_t>(n_tokens) * n_kv_heads * head_dim;
+        const size_t   slab_bytes = static_cast<size_t>(n_layers) * 2u * elems * sizeof(float);
+
+        auto make_kv_fixture = [&](float seed_bias,
+                                   std::unique_ptr<llama_model> & out_m,
+                                   std::unique_ptr<llama_kv_cache> & out_kv) {
+            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+            m->attn_rot = false;
+            m->hparams = {};
+            m->hparams.n_layer_all        = n_layers;
+            m->hparams.n_embd_head_k_full = head_dim;
+            m->hparams.n_embd_head_v_full = head_dim;
+            m->hparams.n_head_arr.fill(n_kv_heads * 2u);
+            m->hparams.n_head_kv_arr.fill(n_kv_heads);
+            std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+            m->layers.resize(n_layers);
+
+            auto kv = std::make_unique<llama_kv_cache>(
+                    *m, false, m->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, /*offload=*/false, /*unified=*/true,
+                    n_tokens + 64u, 2u, 0u, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+            std::vector<std::vector<float>> ks(n_layers, std::vector<float>(elems));
+            std::vector<std::vector<float>> vs(n_layers, std::vector<float>(elems));
+            std::vector<llama_kv_layer_view> lvs(n_layers);
+            for (uint32_t il = 0; il < n_layers; ++il) {
+                for (size_t j = 0; j < elems; ++j) {
+                    ks[il][j] = std::sin(static_cast<float>((j + il * 13u) & 2047u) * 0.01f + seed_bias) * 2.0f;
+                    vs[il][j] = std::cos(static_cast<float>((j + il * 29u) & 2047u) * 0.01f - seed_bias) * 1.5f;
+                }
+                lvs[il] = { il, n_kv_heads, head_dim, ks[il].data(), vs[il].data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+            }
+            CHECK(llama_memory_seq_inject_sparse_kv(kv.get(), 0, 0, n_tokens, lvs.data(), n_layers) == 0,
+                  "seed MKKV fixture for capture workspace test");
+            out_m  = std::move(m);
+            out_kv = std::move(kv);
+        };
+
+        std::unique_ptr<llama_model> m0;
+        std::unique_ptr<llama_kv_cache> kv0;
+        make_kv_fixture(0.1f, m0, kv0);
+        CHECK(m0 != nullptr && kv0 != nullptr, "seed MKKV fixture m0/kv0 must exist");
+        mongrelkv_release_capture_workspace_pool();
+        const auto st0 = mongrelkv_get_capture_workspace_stats();
+        CHECK(st0.pooled_entries == 0u && st0.pooled_bytes == 0u, "pool empty after release");
+
+        std::vector<uint8_t> blob_v1, blob_v2;
+        mongrelkv_byte_buf   blob_b1, blob_b2;
+        mongrelkv_page_summary sum1{}, sum2{};
+        std::string err;
+
+        CHECK(mongrelkv_extract_from_memory(m0.get(), kv0.get(), n_tokens, 0, n_tokens, "int8", {}, blob_v1, &sum1, err), err.c_str());
+        const auto st1 = mongrelkv_get_capture_workspace_stats();
+        CHECK(st1.pooled_entries == 1u && st1.pooled_bytes == slab_bytes,
+              "first >= 1 MiB extraction must recycle its FP32 slab into the bounded pool");
+
+        CHECK(mongrelkv_extract_from_memory(m0.get(), kv0.get(), n_tokens, 0, n_tokens, "int8", {}, blob_b1, &sum2, err), err.c_str());
+        const auto st2 = mongrelkv_get_capture_workspace_stats();
+        CHECK(st2.reuses > st1.reuses && st2.pooled_entries == 1u && st2.pooled_bytes == slab_bytes,
+              "second consecutive extraction must reuse pooled FP32 workspace slab with zero reallocation");
+        CHECK(blob_b1.size() == blob_v1.size() &&
+              std::memcmp(blob_b1.data(), blob_v1.data(), blob_v1.size()) == 0,
+              "MKKV extract byte_buf vs vector output must be 100% bit-exact");
+
+        // Slack reuse: extract a slightly smaller prefix (448 tokens = 3.5 MiB <= 4 MiB, within 25% slack)
+        // onto the recycled 4 MiB slab and verify bit-exact parity against a fresh unpooled capture!
+        {
+            const uint32_t sub_tok = 448u;
+            mongrelkv_byte_buf sub_pooled;
+            CHECK(mongrelkv_extract_from_memory(m0.get(), kv0.get(), n_tokens, 0, sub_tok, "int8", {}, sub_pooled, nullptr, err), err.c_str());
+            const auto st_slack = mongrelkv_get_capture_workspace_stats();
+            CHECK(st_slack.reuses > st2.reuses && st_slack.pooled_entries == 1u && st_slack.pooled_bytes == slab_bytes,
+                  "448-token capture must reuse 4 MiB pooled slab via slack window");
+
+            mongrelkv_set_capture_workspace_pool_bytes_override(0);
+            std::vector<uint8_t> sub_fresh;
+            CHECK(mongrelkv_extract_from_memory(m0.get(), kv0.get(), n_tokens, 0, sub_tok, "int8", {}, sub_fresh, nullptr, err), err.c_str());
+            CHECK(sub_pooled.size() == sub_fresh.size() &&
+                  std::memcmp(sub_pooled.data(), sub_fresh.data(), sub_fresh.size()) == 0,
+                  "slack-reused capture must match fresh unpooled capture bit-for-bit without stale-tail leakage");
+            mongrelkv_set_capture_workspace_pool_bytes_override(k_test_pool_budget);
+        }
+
+        // Tight pool budget (< slab_bytes): extraction MUST still succeed uninitialized without retaining slab in pool.
+        mongrelkv_set_capture_workspace_pool_bytes_override(static_cast<int64_t>(slab_bytes / 2u));
+        const auto st_pre_tight = mongrelkv_get_capture_workspace_stats();
+        CHECK(st_pre_tight.pooled_entries == 0u && st_pre_tight.pooled_bytes == 0u, "override change retires old pool");
+        CHECK(mongrelkv_extract_from_memory(m0.get(), kv0.get(), n_tokens, 0, n_tokens, "int8", {}, blob_v2, nullptr, err), err.c_str());
+        const auto st_post_tight = mongrelkv_get_capture_workspace_stats();
+        CHECK(blob_v2 == blob_v1, "tight-budget direct uninitialized capture must be bit-exact");
+        CHECK(st_post_tight.pooled_entries == 0u && st_post_tight.pooled_bytes == 0u &&
+              st_post_tight.reuses == st_pre_tight.reuses,
+              "slab larger than pool budget must not be retained in pool");
+
+        // Disabled pool (override = 0): succeeds bit-exact with zero retention.
+        mongrelkv_set_capture_workspace_pool_bytes_override(0);
+        const auto st_pre_zero = mongrelkv_get_capture_workspace_stats();
+        CHECK(mongrelkv_extract_from_memory(m0.get(), kv0.get(), n_tokens, 0, n_tokens, "int8", {}, blob_b2, nullptr, err), err.c_str());
+        const auto st_post_zero = mongrelkv_get_capture_workspace_stats();
+        CHECK(blob_b2.size() == blob_v1.size() &&
+              std::memcmp(blob_b2.data(), blob_v1.data(), blob_v1.size()) == 0,
+              "disabled-pool capture must be bit-exact");
+        CHECK(st_post_zero.pooled_entries == 0u && st_post_zero.pooled_bytes == 0u &&
+              st_post_zero.reuses == st_pre_zero.reuses,
+              "pool budget 0 must disable retention");
+
+        // Restore explicit budget and stress concurrent multi-thread captures + concurrent pool retirement!
+        mongrelkv_set_capture_workspace_pool_bytes_override(k_test_pool_budget);
+        constexpr size_t k_threads = 4u;
+        std::vector<std::unique_ptr<llama_model>>    t_models(k_threads);
+        std::vector<std::unique_ptr<llama_kv_cache>> t_kvs(k_threads);
+        std::vector<std::string>                     t_ref_shas(k_threads);
+        for (size_t t = 0; t < k_threads; ++t) {
+            make_kv_fixture(0.3f * static_cast<float>(t + 1u), t_models[t], t_kvs[t]);
+            CHECK(t_models[t] != nullptr && t_kvs[t] != nullptr, "seed concurrent MKKV fixture must exist");
+            std::vector<uint8_t> ref_b;
+            std::string rerr;
+            CHECK(mongrelkv_extract_from_memory(t_models[t].get(), t_kvs[t].get(), n_tokens, 0, n_tokens, "int8", {}, ref_b, nullptr, rerr),
+                  rerr.c_str());
+            t_ref_shas[t] = mongrelkv_sha256_hex(ref_b.data(), ref_b.size());
+        }
+        // Confirm all 4 fixtures have distinct SHA-256 digests so any cross-thread aliasing would be caught immediately!
+        for (size_t a = 0; a < k_threads; ++a) {
+            for (size_t b = a + 1u; b < k_threads; ++b) {
+                CHECK(t_ref_shas[a] != t_ref_shas[b], "concurrent test fixtures must have distinct SHA-256s");
+            }
+        }
+        std::atomic<int>  conc_failures{0};
+        std::atomic<bool> retire_stop{false};
+        std::thread retire_thread([&]() {
+            while (!retire_stop.load(std::memory_order_relaxed)) {
+                mongrelkv_release_capture_workspace_pool();
+                std::this_thread::yield();
+            }
+        });
+        std::vector<std::thread> workers;
+        for (size_t t = 0; t < k_threads; ++t) {
+            workers.emplace_back([&, t]() {
+                for (int iter = 0; iter < 6; ++iter) {
+                    std::string lerr;
+                    if ((iter & 1) == 0) {
+                        std::vector<uint8_t> out;
+                        if (!mongrelkv_extract_from_memory(
+                                t_models[t].get(), t_kvs[t].get(), n_tokens, 0, n_tokens, "int8", {}, out, nullptr, lerr) ||
+                            mongrelkv_sha256_hex(out.data(), out.size()) != t_ref_shas[t]) {
+                            conc_failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else {
+                        mongrelkv_byte_buf out;
+                        if (!mongrelkv_extract_from_memory(
+                                t_models[t].get(), t_kvs[t].get(), n_tokens, 0, n_tokens, "int8", {}, out, nullptr, lerr) ||
+                            mongrelkv_sha256_hex(out.data(), out.size()) != t_ref_shas[t]) {
+                            conc_failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            });
+        }
+        for (auto & w : workers) {
+            w.join();
+        }
+        retire_stop.store(true, std::memory_order_relaxed);
+        retire_thread.join();
+        CHECK(conc_failures.load() == 0, "concurrent captures + concurrent pool retirement must never race or corrupt data");
+        const auto st_conc = mongrelkv_get_capture_workspace_stats();
+        CHECK(st_conc.pooled_entries <= 2u, "capture workspace pool must stay bounded to <= 2 entries");
+        mongrelkv_release_capture_workspace_pool();
+        const auto st_after_retire = mongrelkv_get_capture_workspace_stats();
+        CHECK(st_after_retire.pooled_entries == 0u && st_after_retire.pooled_bytes == 0u,
+              "final pool retirement after concurrent traffic must leave 0 retained entries");
+
+        // Fail-closed on missing sequence (seq_id=1 empty) must clear pre-populated output buffer.
+        CHECK(!mongrelkv_extract_from_memory(m0.get(), kv0.get(), n_tokens, 1, n_tokens, "int8", {}, blob_v1, nullptr, err) && blob_v1.empty(),
+              "failed MKKV extraction must clear output vector");
+        CHECK(!mongrelkv_extract_from_memory(m0.get(), kv0.get(), n_tokens, 1, n_tokens, "int8", {}, blob_b1, nullptr, err) && blob_b1.empty(),
+              "failed MKKV extraction must clear output byte_buf");
+    }
+
+    // 3. End-to-end mongrelkv_extract_from_memory() MLA (K-only) & CHSP (llama_memory_hybrid + chsp_k8v4_l5k4v8_rec8)
+    {
+        // 3a. MLA K-only
+        {
+            const uint32_t n_layers = 2u, head_dim = 64u, n_tokens = 32u;
+            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_DEEPSEEK2, llama_model_default_params()));
+            m->attn_rot = false;
+            m->hparams = {};
+            m->hparams.n_layer_all            = n_layers;
+            m->hparams.n_embd_head_k_mla_impl = head_dim;
+            m->hparams.n_embd_head_v_mla_impl = head_dim;
+            m->hparams.n_embd_head_k_full     = head_dim;
+            m->hparams.n_embd_head_v_full     = head_dim;
+            m->hparams.n_head_arr.fill(2u);
+            m->hparams.n_head_kv_arr.fill(1u);
+            std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+            m->layers.resize(n_layers);
+
+            llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, 64u, 2u, 0u, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+            std::vector<float> k_in(n_tokens * head_dim, 0.375f);
+            llama_kv_layer_view lvs[2] = {
+                { 0u, 1u, head_dim, k_in.data(), nullptr, nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                { 1u, 1u, head_dim, k_in.data(), nullptr, nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+            };
+            CHECK(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tokens, lvs, n_layers) == 0, "seed MLA fixture");
+            std::vector<uint8_t> mla_v;
+            mongrelkv_byte_buf   mla_b;
+            mongrelkv_page_summary ms{};
+            std::string err;
+            CHECK(mongrelkv_extract_from_memory(m.get(), &kv, 64u, 0, n_tokens, "int8", {}, mla_v, &ms, err), err.c_str());
+            CHECK(mongrelkv_extract_from_memory(m.get(), &kv, 64u, 0, n_tokens, "int8", {}, mla_b, nullptr, err), err.c_str());
+            CHECK(ms.format == MONGRELKV_FORMAT_MKKV && ms.scope_id == MONGRELKV_SCOPE_GENERIC_MLA, "MLA scope_id=9");
+            CHECK(mla_b.size() == mla_v.size() && std::memcmp(mla_b.data(), mla_v.data(), mla_v.size()) == 0,
+                  "MLA extract byte_buf vs vector must match bit-for-bit");
+        }
+
+        // 3b. CHSP end-to-end (>= 1 MiB FP32 slab: 2 attn layers * 256 tok * 2 heads * 128 hd * 2 planes * 4B = 2 MiB+)
+        //     confirming actual workspace pool reuse + fused chsp_k8v4_l5k4v8_rec8 parity!
+        {
+            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_NEMOTRON_H_MOE, llama_model_default_params()));
+            m->attn_rot = false;
+            m->hparams = {};
+            m->hparams.n_layer_all        = 3;
+            m->hparams.n_embd             = 64;
+            m->hparams.n_embd_head_k_full = 128;
+            m->hparams.n_embd_head_v_full = 128;
+            m->hparams.ssm_d_conv         = 4;
+            m->hparams.ssm_d_inner        = 64;
+            m->hparams.ssm_d_state        = 32;
+            m->hparams.ssm_dt_rank        = 2;
+            m->hparams.ssm_n_group        = 1;
+            m->hparams.n_head_arr.fill(0);
+            m->hparams.n_head_kv_arr.fill(0);
+            m->hparams.is_recr_impl.fill(0);
+            m->hparams.is_recr_impl[0]  = 1;
+            m->hparams.n_head_arr[1]    = 4;
+            m->hparams.n_head_kv_arr[1] = 2;
+            m->hparams.n_head_arr[2]    = 4;
+            m->hparams.n_head_kv_arr[2] = 2;
+            std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+            m->layers.resize(3);
+
+            const uint32_t n_tok = 256u;
+            const size_t   kv_el = static_cast<size_t>(n_tok) * 2u * 128u;
+            llama_memory_hybrid hmem(
+                    *m, false,
+                    GGML_TYPE_F16, GGML_TYPE_F16, false, n_tok + 32u, 0, LLAMA_SWA_TYPE_NONE,
+                    GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                    2, 0, false, false, true,
+                    [&](int32_t il) { return llama_model_has_kv_layer(m.get(), il); },
+                    [&](int32_t il) { return llama_model_is_recurrent_layer(m.get(), il); });
+
+            std::vector<float> k1(kv_el), v1(kv_el), k2(kv_el), v2(kv_el);
+            for (size_t i = 0; i < kv_el; ++i) {
+                k1[i] = std::sin(static_cast<float>(i & 1023u) * 0.05f) * 2.0f;
+                v1[i] = std::cos(static_cast<float>(i & 1023u) * 0.07f) * 1.5f;
+                k2[i] = std::sin(static_cast<float>(i & 1023u) * 0.03f) * 1.75f;
+                v2[i] = std::cos(static_cast<float>(i & 1023u) * 0.09f) * 2.25f;
+            }
+            std::vector<float> r0(m->hparams.n_embd_r(), 0.25f), s0(m->hparams.n_embd_s(), -0.375f);
+            llama_kv_layer_view kv_vs[2] = {
+                { 1u, 2u, 128u, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                { 2u, 2u, 128u, k2.data(), v2.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+            };
+            llama_recurrent_layer_view rv{ 0u, m->hparams.n_embd_r(), m->hparams.n_embd_s(), 0u, r0.data(), s0.data(), nullptr };
+            llama_hybrid_state_view hsv{ kv_vs, 2u, &rv, 1u, nullptr, 0u, nullptr, 0u };
+            CHECK(llama_memory_seq_inject_hybrid_state(&hmem, 0, 0, n_tok, &hsv) == 0, "seed >=1MiB CHSP fixture");
+
+            mongrelkv_set_capture_workspace_pool_bytes_override(k_test_pool_budget);
+            mongrelkv_release_capture_workspace_pool();
+            std::vector<llama_token> ptoks(n_tok, 42);
+            std::vector<uint8_t> chsp_v;
+            mongrelkv_byte_buf   chsp_b;
+            mongrelkv_page_summary cs{};
+            std::string err;
+            CHECK(mongrelkv_extract_from_memory(m.get(), &hmem, n_tok + 32u, 0, n_tok, "chsp_k8v4_l5k4v8_rec8", ptoks, chsp_v, &cs, err), err.c_str());
+            const auto st_c1 = mongrelkv_get_capture_workspace_stats();
+            CHECK(st_c1.pooled_entries == 1u && st_c1.pooled_bytes >= 1024u * 1024u,
+                  "CHSP >= 1 MiB extraction must populate capture workspace pool");
+            CHECK(mongrelkv_extract_from_memory(m.get(), &hmem, n_tok + 32u, 0, n_tok, "chsp_k8v4_l5k4v8_rec8", ptoks, chsp_b, nullptr, err), err.c_str());
+            const auto st_c2 = mongrelkv_get_capture_workspace_stats();
+            CHECK(st_c2.reuses > st_c1.reuses && st_c2.pooled_entries == 1u,
+                  "second CHSP >= 1 MiB extraction must confirm capture workspace pool reuse");
+            CHECK(cs.format == MONGRELKV_FORMAT_CHSP && cs.n_tokens == n_tok && cs.has_recurrent, "CHSP summary valid");
+            CHECK(chsp_b.size() == chsp_v.size() && std::memcmp(chsp_b.data(), chsp_v.data(), chsp_v.size()) == 0,
+                  "CHSP extract byte_buf vs vector must match bit-for-bit");
+
+            mongrelkv_chsp_parsed parsed;
+            CHECK(mongrelkv_chsp_parse(chsp_b.data(), chsp_b.size(), parsed, err), err.c_str());
+            CHECK(mongrelkv_chsp_validate_numeric(parsed, err), err.c_str());
+        }
+
+        // 3c. End-to-end MHSP extraction through llama_memory_hybrid_idx:
+        //     - n_tok = 6 (< 64, kpool = 8 -> empty pooled indexer n_pool == 0 + zeroed trailing ring slots)
+        //     - n_tok = 64 (== 64, full ring + 8 pooled blocks)
+        //     - n_tok = 512 (> 64, >= 2 MiB FP32 slab -> confirmed MHSP workspace reuse, pooled vs unpooled vs independent reference SHA-256)
+        //     - PLE present AND PLE absent (verifying zeroed ple_conv + required prefix_tokens)
+        //     - GDN permutation parity & empty-vocab fail-closed cleanup
+        {
+            auto run_mhsp_e2e_case = [&](uint32_t n_tok, bool with_ple, bool expect_pool_reuse) {
+                const uint32_t n_layers   = 3u; // L0=GDN (PLE if with_ple), L1=QSA, L2=QSA
+                const uint32_t n_kv_heads = 2u;
+                const uint32_t head_dim   = 128u;
+                const uint32_t idx_hd     = 32u;
+                const uint32_t kpool      = 8u;
+                const uint32_t n_pool     = n_tok / kpool;
+                const uint32_t vocab_sz   = 1000u;
+
+                std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+                m->attn_rot = false;
+                m->hparams = {};
+                m->hparams.n_layer_all            = n_layers;
+                m->hparams.n_embd                 = 16;
+                m->hparams.n_embd_head_k_full     = head_dim;
+                m->hparams.n_embd_head_v_full     = head_dim;
+                m->hparams.n_head_arr.fill(4u);
+                m->hparams.n_head_kv_arr.fill(n_kv_heads);
+                m->hparams.is_recr_impl.fill(0);
+                m->hparams.is_recr_impl[0]        = 1;
+                m->hparams.is_recr_impl[1]        = 0;
+                m->hparams.is_recr_impl[2]        = 0;
+                m->hparams.ssm_d_conv             = 4;
+                m->hparams.ssm_d_state            = 8;  // gdn_dk
+                m->hparams.ssm_n_group            = 2;  // gdn_nk
+                m->hparams.ssm_dt_rank            = 4;  // gdn_nv (nv != nk -> non-trivial GDN V-head permutation!)
+                m->hparams.ssm_d_inner            = 32; // gdn_nv * gdn_dv -> gdn_dv = 8
+                m->hparams.indexer_head_size      = idx_hd;
+                m->hparams.indexer_kpool          = kpool;
+                m->hparams.indexer_kpool_row      = 2;
+                m->hparams.indexer_kpool_by_order = true;
+                m->hparams.dsv4_hc_mult           = 2;
+                m->hparams.ple_ngram_size         = 2;
+                m->hparams.ple_conv_kernel        = 3;
+                m->hparams.ple_n_heads            = with_ple ? 4 : 0;
+                m->hparams.is_ple_impl.reset();
+                if (with_ple) {
+                    m->hparams.is_ple_impl.set(0);
+                }
+                std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+                m->layers.resize(n_layers);
+
+                llama_memory_hybrid_idx himem(
+                        *m, false,
+                        GGML_TYPE_F16, GGML_TYPE_F16, false, n_tok + 32u, 0, LLAMA_SWA_TYPE_NONE,
+                        GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                        2, 0, false, false, true,
+                        [&](int32_t il) { return !m->hparams.is_recr(il); },
+                        [&](int32_t il) { return  m->hparams.is_recr(il); },
+                        [&](int32_t il) { return !m->hparams.is_recr(il); });
+
+                const size_t kv_el   = static_cast<size_t>(n_tok) * n_kv_heads * head_dim;
+                const size_t ring_el = 64u * idx_hd;
+                const size_t pool_el = static_cast<size_t>(n_pool) * idx_hd;
+                const size_t r_el    = m->hparams.n_embd_r();
+                const size_t s_el    = m->hparams.n_embd_s();
+                const size_t p_el    = with_ple ? static_cast<size_t>(llama_model_ple_conv_state_size(m.get())) : 0u;
+
+                std::vector<float> k1(kv_el), v1(kv_el), k2(kv_el), v2(kv_el);
+                for (size_t i = 0; i < kv_el; ++i) {
+                    // Use exact FP16-representable values (multiples of 0.125) so inject->extract FP16 roundtrip is exact!
+                    k1[i] = static_cast<float>(static_cast<int>(i % 17u) - 8) * 0.25f;
+                    v1[i] = static_cast<float>(static_cast<int>(i % 13u) - 6) * 0.25f;
+                    k2[i] = static_cast<float>(static_cast<int>(i % 19u) - 9) * 0.125f;
+                    v2[i] = static_cast<float>(static_cast<int>(i % 11u) - 5) * 0.5f;
+                }
+                std::vector<float> r0(r_el), s0(s_el), p0(p_el);
+                for (size_t i = 0; i < r_el; ++i) { r0[i] = static_cast<float>((i % 23u) + 1u) * 0.125f; }
+                for (size_t i = 0; i < s_el; ++i) { s0[i] = static_cast<float>(static_cast<int>(i % 29u) - 14) * 0.125f; }
+                for (size_t i = 0; i < p_el; ++i) { p0[i] = static_cast<float>((i % 15u) + 1u) * 0.25f; }
+
+                std::vector<float> ring1(ring_el, 0.0f), ring2(ring_el, 0.0f);
+                const uint32_t tail_start = n_tok > 64u ? (n_tok - 64u) : 0u;
+                for (uint32_t pos = tail_start; pos < n_tok; ++pos) {
+                    const uint32_t slot = pos & 63u;
+                    for (uint32_t d = 0; d < idx_hd; ++d) {
+                        ring1[static_cast<size_t>(slot) * idx_hd + d] = static_cast<float>(((pos + d) % 9u) + 1u) * 0.25f;
+                        ring2[static_cast<size_t>(slot) * idx_hd + d] = -static_cast<float>(((pos + d) % 7u) + 1u) * 0.25f;
+                    }
+                }
+                std::vector<float> pool1(pool_el), pool2(pool_el);
+                for (size_t i = 0; i < pool_el; ++i) {
+                    pool1[i] = static_cast<float>((i % 11u) + 1u) * 0.25f;
+                    pool2[i] = -static_cast<float>((i % 13u) + 1u) * 0.125f;
+                }
+                std::vector<llama_token> toks(n_tok);
+                for (uint32_t i = 0; i < n_tok; ++i) {
+                    toks[i] = static_cast<llama_token>((i * 7u + 3u) % vocab_sz);
+                }
+
+                llama_kv_layer_view kvs[2] = {
+                    { 1u, n_kv_heads, head_dim, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                    { 2u, n_kv_heads, head_dim, k2.data(), v2.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                };
+                llama_recurrent_layer_view rv{ 0u, static_cast<uint32_t>(r_el), static_cast<uint32_t>(s_el),
+                                               static_cast<uint32_t>(p_el), r0.data(), s0.data(), with_ple ? p0.data() : nullptr };
+                llama_idx_layer_view ivs[2] = {
+                    { 1u, idx_hd, kpool, n_pool, nullptr, ring1.data(), n_pool > 0u ? pool1.data() : nullptr },
+                    { 2u, idx_hd, kpool, n_pool, nullptr, ring2.data(), n_pool > 0u ? pool2.data() : nullptr },
+                };
+                llama_hybrid_state_view hsv{ kvs, 2u, &rv, 1u, ivs, 2u, with_ple ? toks.data() : nullptr, with_ple ? n_tok : 0u };
+                CHECK(llama_memory_seq_inject_hybrid_state(&himem, 0, 0, n_tok, &hsv) == 0, "seed MHSP hybrid_idx fixture");
+
+                std::string err;
+                // Fail-closed: empty vocab (override=0) must fail and clear pre-populated output!
+                {
+                    mongrelkv_byte_buf bad_b;
+                    std::vector<uint8_t> bad_v(64u, 0xEEu);
+                    CHECK(!mongrelkv_extract_from_memory(m.get(), &himem, n_tok + 32u, 0, n_tok, "mhsp_v2_k4v8_l35q8_rec8", toks, bad_v, nullptr, err, 0u) && bad_v.empty(),
+                          "MHSP extract with empty vocab must fail closed and clear vector");
+                    CHECK(!mongrelkv_extract_from_memory(m.get(), &himem, n_tok + 32u, 0, n_tok, "mhsp_v2_k4v8_l35q8_rec8", toks, bad_b, nullptr, err, 0u) && bad_b.empty(),
+                          "MHSP extract with empty vocab must fail closed and clear byte_buf");
+                }
+                // Fail-closed when !with_ple and prefix_tokens omitted
+                if (!with_ple) {
+                    std::vector<uint8_t> bad_v(64u, 0xDDu);
+                    CHECK(!mongrelkv_extract_from_memory(m.get(), &himem, n_tok + 32u, 0, n_tok, "mhsp_v2_k4v8_l35q8_rec8", {}, bad_v, nullptr, err, vocab_sz) && bad_v.empty(),
+                          "MHSP extract without PLE and without prefix_tokens must fail closed");
+                }
+
+                // Independent reference built directly via mongrelkv_mhsp_encode (with GDN HF permutation + group32 K4/V8)
+                mongrelkv_mhsp_encode_input ref_inp;
+                ref_inp.rec_quant              = MONGRELKV_REC_INT8_G32;
+                ref_inp.envelope.n_pos         = n_tok;
+                ref_inp.envelope.tmax          = n_tok + 32u;
+                ref_inp.header.hidden          = 16u;
+                ref_inp.header.n_layers        = n_layers;
+                ref_inp.header.n_qsa           = 2u;
+                ref_inp.header.n_gdn           = 1u;
+                ref_inp.header.n_kv_heads      = n_kv_heads;
+                ref_inp.header.head_dim        = head_dim;
+                ref_inp.header.idx_hd          = idx_hd;
+                ref_inp.header.idx_kpool       = kpool;
+                ref_inp.header.ple_index       = 0u;
+                ref_inp.header.hc              = 2u;
+                ref_inp.header.gdn_nk          = 2u;
+                ref_inp.header.gdn_nv          = 4u;
+                ref_inp.header.gdn_dk          = 8u;
+                ref_inp.header.gdn_dv          = 8u;
+                ref_inp.header.gdn_dconv       = 4u;
+                ref_inp.header.ple_conv_k      = 3u;
+                ref_inp.header.ple_ngram       = 2u;
+                ref_inp.header.vocab           = vocab_sz;
+                ref_inp.header.kv_type         = MONGRELKV_HYBRID_KV_Q8_0;
+                const size_t exp_ple_el = (3u - 1u) * 2u * 2u * 16u;
+                ref_inp.ple_conv_f32     = with_ple ? p0 : std::vector<float>(exp_ple_el, 0.0f);
+                ref_inp.last_h_nextn_f32.assign(2u * 16u, 0.0f);
+                ref_inp.tok_hist.assign(toks.begin(), toks.end());
+                ref_inp.layers.resize(n_layers);
+                ref_inp.layers[0].row = { 0u, MONGRELKV_MHSP_LAYER_GDN, MONGRELKV_MHSP_PRESENCE_CONV | MONGRELKV_MHSP_PRESENCE_GDN, 1u, n_tok, 0u };
+                ref_inp.layers[0].gdn_conv_f32.resize(r_el);
+                ref_inp.layers[0].gdn_state_f32.resize(s_el);
+                CHECK(mongrelkv_gdn_permute_conv_v_channels(r0.data(), ref_inp.layers[0].gdn_conv_f32.data(), 4u, 2u, 4u, 8u, 8u, /*hf_to_gguf=*/false, err), err.c_str());
+                CHECK(mongrelkv_gdn_permute_v_heads(s0.data(), ref_inp.layers[0].gdn_state_f32.data(), 2u, 4u, 8u, 8u, /*hf_to_gguf=*/false, err), err.c_str());
+                ref_inp.layers[1].row = { 1u, MONGRELKV_MHSP_LAYER_QSA, MONGRELKV_MHSP_PRESENCE_KV | MONGRELKV_MHSP_PRESENCE_INDEXER, kpool, n_pool, 0u };
+                ref_inp.layers[1].k_f32 = k1; ref_inp.layers[1].v_f32 = v1;
+                ref_inp.layers[1].idx_ring_f32 = ring1; ref_inp.layers[1].idx_pooled_f32 = pool1;
+                ref_inp.layers[1].k_sim_bits = 4u; ref_inp.layers[1].v_sim_bits = 8u;
+                ref_inp.layers[2].row = { 2u, MONGRELKV_MHSP_LAYER_QSA, MONGRELKV_MHSP_PRESENCE_KV | MONGRELKV_MHSP_PRESENCE_INDEXER, kpool, n_pool, 0u };
+                ref_inp.layers[2].k_f32 = k2; ref_inp.layers[2].v_f32 = v2;
+                ref_inp.layers[2].idx_ring_f32 = ring2; ref_inp.layers[2].idx_pooled_f32 = pool2;
+                ref_inp.layers[2].k_sim_bits = 4u; ref_inp.layers[2].v_sim_bits = 8u;
+
+                std::vector<uint8_t> ref_blob;
+                CHECK(mongrelkv_mhsp_encode(ref_inp, ref_blob, err), err.c_str());
+                const std::string ref_sha = mongrelkv_sha256_hex(ref_blob.data(), ref_blob.size());
+
+                // Pooled extraction (vector + byte_buf) with explicit pool budget
+                mongrelkv_set_capture_workspace_pool_bytes_override(k_test_pool_budget);
+                mongrelkv_release_capture_workspace_pool();
+                std::vector<uint8_t> mhsp_v;
+                mongrelkv_byte_buf   mhsp_b;
+                mongrelkv_page_summary ms{};
+                const std::vector<llama_token> & pass_toks = with_ple ? std::vector<llama_token>{} : toks;
+                CHECK(mongrelkv_extract_from_memory(m.get(), &himem, n_tok + 32u, 0, n_tok, "mhsp_v2_k4v8_l35q8_rec8", pass_toks, mhsp_v, &ms, err, vocab_sz), err.c_str());
+                const auto st_m1 = mongrelkv_get_capture_workspace_stats();
+                CHECK(mongrelkv_extract_from_memory(m.get(), &himem, n_tok + 32u, 0, n_tok, "mhsp_v2_k4v8_l35q8_rec8", pass_toks, mhsp_b, nullptr, err, vocab_sz), err.c_str());
+                const auto st_m2 = mongrelkv_get_capture_workspace_stats();
+
+                if (expect_pool_reuse) {
+                    CHECK(st_m1.pooled_entries == 1u && st_m1.pooled_bytes >= 1024u * 1024u,
+                          "MHSP >= 1 MiB extraction must retain its FP32 workspace slab in pool");
+                    CHECK(st_m2.reuses > st_m1.reuses && st_m2.pooled_entries == 1u,
+                          "second MHSP >= 1 MiB extraction must confirm capture workspace pool reuse");
+                }
+                CHECK(ms.format == MONGRELKV_FORMAT_MHSP && ms.n_tokens == n_tok && ms.has_recurrent, "MHSP summary valid");
+                CHECK(mhsp_v == ref_blob && mongrelkv_sha256_hex(mhsp_v.data(), mhsp_v.size()) == ref_sha,
+                      "MHSP end-to-end extracted vector blob must match independent reference SHA-256 bit-for-bit");
+                CHECK(mhsp_b.size() == ref_blob.size() && std::memcmp(mhsp_b.data(), ref_blob.data(), ref_blob.size()) == 0,
+                      "MHSP end-to-end extracted byte_buf must match independent reference bit-for-bit");
+
+                // Unpooled (budget = 0) parity check
+                mongrelkv_set_capture_workspace_pool_bytes_override(0);
+                mongrelkv_byte_buf mhsp_unpooled;
+                CHECK(mongrelkv_extract_from_memory(m.get(), &himem, n_tok + 32u, 0, n_tok, "mhsp_v2_k4v8_l35q8_rec8", pass_toks, mhsp_unpooled, nullptr, err, vocab_sz), err.c_str());
+                CHECK(mhsp_unpooled.size() == ref_blob.size() &&
+                      std::memcmp(mhsp_unpooled.data(), ref_blob.data(), ref_blob.size()) == 0,
+                      "MHSP unpooled extraction must match pooled & reference bit-for-bit");
+                mongrelkv_set_capture_workspace_pool_bytes_override(k_test_pool_budget);
+
+                // Parse & verify wire structure (including n_pool == 0 on n_tok=6)
+                mongrelkv_mhsp_parsed parsed;
+                CHECK(mongrelkv_mhsp_parse(mhsp_b.data(), mhsp_b.size(), parsed, err), err.c_str());
+                CHECK(mongrelkv_mhsp_validate_numeric(parsed, err), err.c_str());
+                CHECK(parsed.layers[1].row.n_pool == n_pool && parsed.layers[2].row.n_pool == n_pool,
+                      "MHSP parsed n_pool must match expected token/kpool ratio");
+            };
+
+            run_mhsp_e2e_case(/*n_tok=*/6u,   /*with_ple=*/true,  /*expect_pool_reuse=*/false); // < 64 tokens, empty pooled (n_pool=0), partial ring zero-fill
+            run_mhsp_e2e_case(/*n_tok=*/64u,  /*with_ple=*/true,  /*expect_pool_reuse=*/false); // == 64 tokens, full ring
+            run_mhsp_e2e_case(/*n_tok=*/512u, /*with_ple=*/true,  /*expect_pool_reuse=*/true);  // > 64 tokens, >= 2 MiB FP32 slab -> confirmed pool reuse!
+            run_mhsp_e2e_case(/*n_tok=*/512u, /*with_ple=*/false, /*expect_pool_reuse=*/true);  // PLE absent -> zeroed ple_conv + required prefix_tokens + pool reuse!
+        }
+    }
+
+    mongrelkv_release_capture_workspace_pool();
+    const auto st_end = mongrelkv_get_capture_workspace_stats();
+    CHECK(st_end.pooled_entries == 0u && st_end.pooled_bytes == 0u, "release_capture_workspace_pool must empty pool");
+
+    llama_backend_free();
+}
+
 
 static void test_mtp_speculative_gating_and_nextn_carryover() {
     // 1. Fail-closed speculative draft-ctx gating helpers (null, standalone n-grams, and mixed MTP + companion matrices).
@@ -5089,6 +7551,15 @@ int main(int argc, char ** argv) {
         return 2;
     }
 
+    // Isolate all 30 unit test suites from ambient MongrelKV env vars (CLI modes above keep caller env intact).
+    scoped_env_var suite_env_long_ctx("LLAMA_MONGRELKV_LONG_CONTEXT");
+    scoped_env_var suite_env_llama_blob("LLAMA_MONGRELKV_MAX_BLOB_BYTES");
+    scoped_env_var suite_env_fb_blob("MONGRELKV_MAX_BLOB_BYTES");
+    scoped_env_var suite_env_llama_dec("LLAMA_MONGRELKV_MAX_DECODED_BYTES");
+    scoped_env_var suite_env_fb_dec("MONGRELKV_MAX_DECODED_BYTES");
+    scoped_env_var suite_env_http_cap("LLAMA_MONGRELKV_HTTP_MAX_PAYLOAD_BYTES");
+    scoped_env_var suite_env_ws_pool("LLAMA_MONGRELKV_CAPTURE_WORKSPACE_BYTES");
+
     test_v2_roundtrip_and_mixed_quant();
     test_v1_exact_int4_signed_nibbles_and_bf16();
     test_fail_closed_parsing();
@@ -5114,12 +7585,16 @@ int main(int argc, char ** argv) {
     test_mhsp_inplace_gdn_permute_and_parallel_encode_parity();
     test_slicing8_crc32_and_parallel_encode_v2_parity();
     test_direct_confined_file_read_and_byte_buf();
+    test_pipelined_and_concurrent_digests();
+    test_hydrated_precheck_and_default_entry_cap();
+    test_fused_group32_q8_0_mhsp_chsp_parity();
+    test_capture_workspace_reuse_and_byte_buf_encoders();
     test_mtp_speculative_gating_and_nextn_carryover();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (26/26 test suites)\n");
+    std::printf("test-mongrelkv PASSED (30/30 test suites)\n");
     return 0;
 }
