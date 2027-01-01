@@ -2577,7 +2577,7 @@ bool mhsp_header_geometry(
         return false;
     }
     if (h.hidden == 0u || h.head_dim == 0u || h.n_kv_heads == 0u || h.vocab == 0u ||
-        h.gdn_dconv == 0u || h.ple_conv_k == 0u) {
+        h.hc == 0u || h.gdn_dconv == 0u || h.ple_conv_k == 0u) {
         err = "MHSP invalid zero geometry dimension";
         return false;
     }
@@ -2754,7 +2754,8 @@ bool validate_mhsp_for_model(
         return false;
     }
     const llama_vocab * vocab = llama_model_get_vocab(model);
-    if (vocab && static_cast<uint32_t>(llama_vocab_n_tokens(vocab)) != h.vocab) {
+    const int32_t model_vocab = vocab ? llama_vocab_n_tokens(vocab) : 0;
+    if (model_vocab > 0 && static_cast<uint32_t>(model_vocab) != h.vocab) {
         err = "MHSP vocab size mismatches loaded model";
         return false;
     }
@@ -2794,6 +2795,16 @@ bool validate_mhsp_for_model(
     }
     if (has_idx && (model_idx_hd != h.idx_hd || model_kpool != h.idx_kpool)) {
         err = "MHSP QSA indexer geometry mismatches loaded model";
+        return false;
+    }
+    const uint32_t model_hc = llama_model_hc_mult(model);
+    if (model_hc > 0u && model_hc != h.hc) {
+        err = "MHSP hc mismatches loaded model";
+        return false;
+    }
+    const int32_t model_nextn = llama_model_n_embd_nextn(model);
+    if (model_nextn > 0 && parsed.last_h_nextn_elems != static_cast<size_t>(model_nextn)) {
+        err = "MHSP last_h_nextn width mismatches loaded model n_embd_nextn";
         return false;
     }
     if (has_ple) {
@@ -7928,6 +7939,7 @@ bool mongrelkv_stage_hybrid_kv_native(
 static bool mongrelkv_inject_impl(
         const struct llama_model * model,
         struct llama_context * ctx,
+        llama_memory_t mem_override,
         llama_seq_id seq_id,
         const uint8_t * blob,
         size_t blob_len,
@@ -7940,7 +7952,8 @@ static bool mongrelkv_inject_impl(
         mongrelkv_inject_stats * out_stats,
         std::string & err,
         bool * out_kv_full,
-        bool * out_need_blob_reload) {
+        bool * out_need_blob_reload,
+        std::vector<float> * out_last_h_nextn) {
     if (out_kv_full) {
         *out_kv_full = false;
     }
@@ -7950,8 +7963,12 @@ static bool mongrelkv_inject_impl(
     if (out_stats) {
         *out_stats = {};
     }
+    if (out_last_h_nextn) {
+        out_last_h_nextn->clear();
+    }
     const bool metadata_only = (blob == nullptr || blob_len == 0u);
-    if (!model || !ctx) {
+    llama_memory_t mem = ctx ? llama_get_memory(ctx) : mem_override;
+    if (!model || !mem) {
         err = "invalid arguments to mongrelkv_inject_into_context";
         return false;
     }
@@ -7964,8 +7981,11 @@ static bool mongrelkv_inject_impl(
     if (!mongrelkv_compute_rope_delta_pos(opts.pos_offset, opts.captured_token_origin, delta_pos, err)) {
         return false;
     }
+    if (delta_pos > 0 && !ctx) {
+        err = "non-zero RoPE delta_pos requires a live llama_context";
+        return false;
+    }
 
-    llama_memory_t mem = llama_get_memory(ctx);
     if (!llama_memory_supports_sparse_kv(mem)) {
         err = "model memory backend does not support sparse KV injection";
         return false;
@@ -8025,18 +8045,22 @@ static bool mongrelkv_inject_impl(
         hyd_key.crc32                 = actual_crc32;
         hyd_key.pos_offset            = opts.pos_offset;
         hyd_key.captured_token_origin = opts.captured_token_origin;
-        hyd_key.context_geometry_fp   = mongrelkv_context_geometry_fingerprint(model, ctx, delta_pos);
+        hyd_key.context_geometry_fp   = ctx
+                ? mongrelkv_context_geometry_fingerprint(model, ctx, delta_pos)
+                : mongrelkv_model_geometry_fingerprint(model, mem);
         hyd_key.invalidation_gen      = hydrated_cache->generation();
 
         auto cached = metadata_only ? hydrated_cache->lookup_hit_only(hyd_key)
                                     : hydrated_cache->lookup(hyd_key);
         if (cached) {
             const auto t_inj0 = std::chrono::steady_clock::now();
-            if (llama_context_memory_update(ctx, false) < 0) {
-                err = "failed to flush pending memory updates before hydrated snapshot restore";
-                return false;
+            if (ctx) {
+                if (llama_context_memory_update(ctx, false) < 0) {
+                    err = "failed to flush pending memory updates before hydrated snapshot restore";
+                    return false;
+                }
+                llama_synchronize(ctx);
             }
-            llama_synchronize(ctx);
             const int32_t rc = llama_memory_seq_restore_hydrated_snapshot(mem, seq_id, cached->snapshot.get());
             if (rc != 0) {
                 if (rc == -2) {
@@ -8050,6 +8074,9 @@ static bool mongrelkv_inject_impl(
                 return false;
             }
             const auto t_inj1 = std::chrono::steady_clock::now();
+            if (out_last_h_nextn) {
+                *out_last_h_nextn = cached->last_h_nextn;
+            }
             if (out_stats) {
                 out_stats->n_tokens           = cached->n_tokens;
                 out_stats->n_layers           = cached->n_layers;
@@ -8077,7 +8104,7 @@ static bool mongrelkv_inject_impl(
         hydrated_cache->record_disabled_miss();
     }
 
-    auto try_cache_hydrated = [&](uint32_t n_tokens, uint32_t n_layers) {
+    auto try_cache_hydrated = [&](uint32_t n_tokens, uint32_t n_layers, const std::vector<float> * nextn = nullptr) {
         if (!use_hyd_cache) {
             return;
         }
@@ -8089,8 +8116,10 @@ static bool mongrelkv_inject_impl(
         std::shared_ptr<llama_memory_hydrated_snapshot> snap_ptr(
                 raw_snap,
                 [](llama_memory_hydrated_snapshot * p) { llama_memory_hydrated_snapshot_free(p); });
-        const size_t nb = llama_memory_hydrated_snapshot_nbytes(snap_ptr.get());
-        if (nb > hydrated_cache->max_bytes()) {
+        const size_t snap_nb  = llama_memory_hydrated_snapshot_nbytes(snap_ptr.get());
+        const size_t nextn_nb = nextn ? (nextn->size() * sizeof(float)) : 0u;
+        size_t total_nb = 0u;
+        if (add_overflow(snap_nb, nextn_nb, total_nb) || total_nb > hydrated_cache->max_bytes()) {
             return;
         }
         auto entry = std::make_shared<mongrelkv_hydrated_cache_entry>();
@@ -8099,8 +8128,11 @@ static bool mongrelkv_inject_impl(
         entry->crc32     = actual_crc32;
         entry->n_tokens  = n_tokens;
         entry->n_layers  = n_layers;
-        entry->nbytes    = nb;
+        entry->nbytes    = total_nb;
         entry->snapshot  = std::move(snap_ptr);
+        if (nextn && !nextn->empty()) {
+            entry->last_h_nextn = *nextn;
+        }
         hydrated_cache->insert(hyd_key, std::move(entry));
     };
 
@@ -8459,11 +8491,13 @@ static bool mongrelkv_inject_impl(
         const auto t_dq1 = std::chrono::steady_clock::now();
 
         const auto t_inj0 = std::chrono::steady_clock::now();
-        if (llama_context_memory_update(ctx, false) < 0) {
-            err = "failed to flush pending memory updates before sparse KV injection";
-            return false;
+        if (ctx) {
+            if (llama_context_memory_update(ctx, false) < 0) {
+                err = "failed to flush pending memory updates before sparse KV injection";
+                return false;
+            }
+            llama_synchronize(ctx);
         }
-        llama_synchronize(ctx);
         const int32_t inj_rc = llama_memory_seq_inject_sparse_kv(
                 mem, seq_id, opts.pos_offset, parsed.n_tokens,
                 views.data(), static_cast<uint32_t>(views.size()));
@@ -8734,11 +8768,13 @@ static bool mongrelkv_inject_impl(
         state.n_tok_hist    = 0u;
 
         const auto t_inj0 = std::chrono::steady_clock::now();
-        if (llama_context_memory_update(ctx, false) < 0) {
-            err = "failed to flush pending memory updates before CHSP injection";
-            return false;
+        if (ctx) {
+            if (llama_context_memory_update(ctx, false) < 0) {
+                err = "failed to flush pending memory updates before CHSP injection";
+                return false;
+            }
+            llama_synchronize(ctx);
         }
-        llama_synchronize(ctx);
         const int32_t rc = llama_memory_seq_inject_hybrid_state(
                 mem, seq_id, 0, parsed.envelope.n_pos, &state);
         if (rc != 0) {
@@ -8806,8 +8842,13 @@ static bool mongrelkv_inject_impl(
             return false;
         }
     }
-    if (!opts.prevalidated_numeric &&
-        !validate_f32_wire_slice(parsed.last_h_nextn_bytes, parsed.last_h_nextn_elems, "MHSP last_h_nextn", err)) {
+    std::vector<float> nextn_buf;
+    if (use_hyd_cache || out_last_h_nextn != nullptr) {
+        if (!decode_f32_wire_slice(parsed.last_h_nextn_bytes, parsed.last_h_nextn_elems, nextn_buf, "MHSP last_h_nextn", err)) {
+            return false;
+        }
+    } else if (!opts.prevalidated_numeric &&
+               !validate_f32_wire_slice(parsed.last_h_nextn_bytes, parsed.last_h_nextn_elems, "MHSP last_h_nextn", err)) {
         return false;
     }
 
@@ -9073,11 +9114,13 @@ static bool mongrelkv_inject_impl(
     state.n_tok_hist    = has_ple ? static_cast<uint32_t>(tok_hist_buf.size()) : 0u;
 
     const auto t_inj0 = std::chrono::steady_clock::now();
-    if (llama_context_memory_update(ctx, false) < 0) {
-        err = "failed to flush pending memory updates before MHSP injection";
-        return false;
+    if (ctx) {
+        if (llama_context_memory_update(ctx, false) < 0) {
+            err = "failed to flush pending memory updates before MHSP injection";
+            return false;
+        }
+        llama_synchronize(ctx);
     }
-    llama_synchronize(ctx);
     const int32_t rc = llama_memory_seq_inject_hybrid_state(
             mem, seq_id, 0, parsed.envelope.n_pos, &state);
     if (rc != 0) {
@@ -9091,7 +9134,10 @@ static bool mongrelkv_inject_impl(
         }
         return false;
     }
-    try_cache_hydrated(parsed.envelope.n_pos, static_cast<uint32_t>(kv_views.size() + recr_views.size()));
+    try_cache_hydrated(parsed.envelope.n_pos, static_cast<uint32_t>(kv_views.size() + recr_views.size()), &nextn_buf);
+    if (out_last_h_nextn) {
+        *out_last_h_nextn = std::move(nextn_buf);
+    }
 
     const auto t_inj1 = std::chrono::steady_clock::now();
     if (out_stats) {
@@ -9114,11 +9160,15 @@ bool mongrelkv_inject_into_context(
         mongrelkv_inject_stats * out_stats,
         std::string & err,
         bool * out_kv_full) {
+    if (!model || !ctx) {
+        err = "invalid arguments to mongrelkv_inject_into_context";
+        return false;
+    }
     mongrelkv_inject_options opts;
     opts.pos_offset = pos_offset;
     return mongrelkv_inject_impl(
-            model, ctx, seq_id, blob, blob_len, nullptr, nullptr, nullptr, nullptr,
-            opts, nullptr, out_stats, err, out_kv_full, nullptr);
+            model, ctx, nullptr, seq_id, blob, blob_len, nullptr, nullptr, nullptr, nullptr,
+            opts, nullptr, out_stats, err, out_kv_full, nullptr, nullptr);
 }
 
 bool mongrelkv_inject_into_context_ex(
@@ -9131,10 +9181,46 @@ bool mongrelkv_inject_into_context_ex(
         mongrelkv_hydrated_cache * hydrated_cache,
         mongrelkv_inject_stats * out_stats,
         std::string & err,
-        bool * out_kv_full) {
+        bool * out_kv_full,
+        std::vector<float> * out_last_h_nextn) {
+    if (!model || !ctx) {
+        err = "invalid arguments to mongrelkv_inject_into_context";
+        return false;
+    }
     return mongrelkv_inject_impl(
-            model, ctx, seq_id, blob, blob_len, nullptr, nullptr, nullptr, nullptr,
-            opts, hydrated_cache, out_stats, err, out_kv_full, nullptr);
+            model, ctx, nullptr, seq_id, blob, blob_len, nullptr, nullptr, nullptr, nullptr,
+            opts, hydrated_cache, out_stats, err, out_kv_full, nullptr, out_last_h_nextn);
+}
+
+bool mongrelkv_inject_page_into_memory(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        llama_memory_t mem,
+        llama_seq_id seq_id,
+        const mongrelkv_stored_page & page,
+        const mongrelkv_inject_options & opts,
+        mongrelkv_hydrated_cache * hydrated_cache,
+        mongrelkv_inject_stats * out_stats,
+        std::string & err,
+        bool * out_kv_full,
+        bool * out_need_blob_reload,
+        std::vector<float> * out_last_h_nextn) {
+    mongrelkv_inject_options eff_opts = opts;
+    if (eff_opts.tenant_id.empty()) {
+        eff_opts.tenant_id = page.tenant_id;
+    }
+    eff_opts.prevalidated_numeric = eff_opts.prevalidated_numeric || page.numeric_verified;
+    const uint32_t * crc_ptr = page.crc32_hex.empty() ? nullptr : &page.crc32;
+    const uint8_t * blob_ptr = page.blob.empty() ? nullptr : page.blob.data();
+    const size_t    blob_len = page.blob.size();
+    const mongrelkv_page_format * fmt_ptr = page.metadata_only ? &page.format : nullptr;
+    return mongrelkv_inject_impl(
+            model, ctx, mem, seq_id, blob_ptr, blob_len,
+            page.parsed.valid ? &page.parsed : nullptr,
+            page.sha256.empty() ? nullptr : &page.sha256,
+            crc_ptr,
+            fmt_ptr,
+            eff_opts, hydrated_cache, out_stats, err, out_kv_full, out_need_blob_reload, out_last_h_nextn);
 }
 
 bool mongrelkv_inject_page_into_context(
@@ -9147,23 +9233,15 @@ bool mongrelkv_inject_page_into_context(
         mongrelkv_inject_stats * out_stats,
         std::string & err,
         bool * out_kv_full,
-        bool * out_need_blob_reload) {
-    mongrelkv_inject_options eff_opts = opts;
-    if (eff_opts.tenant_id.empty()) {
-        eff_opts.tenant_id = page.tenant_id;
+        bool * out_need_blob_reload,
+        std::vector<float> * out_last_h_nextn) {
+    if (!model || !ctx) {
+        err = "invalid arguments to mongrelkv_inject_into_context";
+        return false;
     }
-    eff_opts.prevalidated_numeric = eff_opts.prevalidated_numeric || page.numeric_verified;
-    const uint32_t * crc_ptr = page.crc32_hex.empty() ? nullptr : &page.crc32;
-    const uint8_t * blob_ptr = page.blob.empty() ? nullptr : page.blob.data();
-    const size_t    blob_len = page.blob.size();
-    const mongrelkv_page_format * fmt_ptr = page.metadata_only ? &page.format : nullptr;
-    return mongrelkv_inject_impl(
-            model, ctx, seq_id, blob_ptr, blob_len,
-            page.parsed.valid ? &page.parsed : nullptr,
-            page.sha256.empty() ? nullptr : &page.sha256,
-            crc_ptr,
-            fmt_ptr,
-            eff_opts, hydrated_cache, out_stats, err, out_kv_full, out_need_blob_reload);
+    return mongrelkv_inject_page_into_memory(
+            model, ctx, llama_get_memory(ctx), seq_id, page, opts,
+            hydrated_cache, out_stats, err, out_kv_full, out_need_blob_reload, out_last_h_nextn);
 }
 
 bool mongrelkv_extract_from_context(
@@ -9175,7 +9253,9 @@ bool mongrelkv_extract_from_context(
         const std::vector<llama_token> & prefix_tokens,
         std::vector<uint8_t> & out_blob,
         mongrelkv_page_summary * out_summary,
-        std::string & err) {
+        std::string & err,
+        const float * last_h_nextn,
+        size_t last_h_nextn_elems) {
     out_blob.clear();
     if (out_summary) {
         *out_summary = {};
@@ -9200,6 +9280,10 @@ bool mongrelkv_extract_from_context(
     // 1. Pure-attention MKKV v2 extraction (Bolt fa_5_11_17_23 or generic_global)
     // -----------------------------------------------------------------------
     if (!llama_memory_supports_hybrid_state(mem)) {
+        if (last_h_nextn != nullptr || last_h_nextn_elems != 0u) {
+            err = "last_h_nextn is only supported for MHSP extraction";
+            return false;
+        }
         const int32_t n_layer = llama_model_n_layer(model);
         std::vector<uint16_t> global_lids;
         for (int32_t il = 0; il < n_layer; ++il) {
@@ -9340,6 +9424,10 @@ bool mongrelkv_extract_from_context(
     // 2. Cascade 3 (nemotron_h_moe) CHSP v1/v2 extraction
     // -----------------------------------------------------------------------
     if (fmt_name == "chsp") {
+        if (last_h_nextn != nullptr || last_h_nextn_elems != 0u) {
+            err = "last_h_nextn is only supported for MHSP extraction";
+            return false;
+        }
         bool apply_k8v4_l5k4v8 = false;
         mongrelkv_hybrid_kv_type   kv_type   = MONGRELKV_HYBRID_KV_Q8_0;
         mongrelkv_hybrid_rec_quant rec_quant = MONGRELKV_REC_FP32;
@@ -9545,7 +9633,23 @@ bool mongrelkv_extract_from_context(
             ? static_cast<size_t>(llama_model_ple_conv_state_size(model))
             : static_cast<size_t>(ple_k - 1u) * ple_ngram * hc * hidden;
     enc.ple_conv_f32.assign(ple_elems, 0.0f);
-    enc.last_h_nextn_f32.assign(static_cast<size_t>(hc) * hidden, 0.0f);
+    const size_t nextn_elems = static_cast<size_t>(hc) * hidden;
+    if (last_h_nextn != nullptr || last_h_nextn_elems != 0u) {
+        if (last_h_nextn == nullptr || last_h_nextn_elems != nextn_elems) {
+            err = "MHSP extraction last_h_nextn size mismatch (expected " + std::to_string(nextn_elems) + " floats)";
+            return false;
+        }
+        enc.last_h_nextn_f32.resize(nextn_elems);
+        for (size_t i = 0; i < nextn_elems; ++i) {
+            if (!std::isfinite(last_h_nextn[i])) {
+                err = "MHSP extraction last_h_nextn contains non-finite value";
+                return false;
+            }
+            enc.last_h_nextn_f32[i] = last_h_nextn[i];
+        }
+    } else {
+        enc.last_h_nextn_f32.assign(nextn_elems, 0.0f);
+    }
     enc.layers.resize(n_layer);
 
     std::vector<llama_kv_layer_mut_view> kv_views;

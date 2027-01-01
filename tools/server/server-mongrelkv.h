@@ -724,6 +724,7 @@ struct mongrelkv_hydrated_cache_entry {
     uint32_t    n_layers = 0;
     size_t      nbytes   = 0;
     std::shared_ptr<llama_memory_hydrated_snapshot> snapshot;
+    std::vector<float> last_h_nextn; // MHSP carryover [hc * hidden] for MTP speculative decoding (empty for MKKV/CHSP)
 };
 
 class mongrelkv_hydrated_cache {
@@ -1044,7 +1045,8 @@ bool mongrelkv_inject_into_context_ex(
         mongrelkv_hydrated_cache * hydrated_cache,
         mongrelkv_inject_stats * out_stats,
         std::string & err,
-        bool * out_kv_full = nullptr);
+        bool * out_kv_full = nullptr,
+        std::vector<float> * out_last_h_nextn = nullptr);
 
 struct mongrelkv_path_load_stats {
     bool   path_meta_hit            = false;
@@ -1086,12 +1088,29 @@ bool mongrelkv_inject_page_into_context(
         mongrelkv_inject_stats * out_stats,
         std::string & err,
         bool * out_kv_full = nullptr,
-        bool * out_need_blob_reload = nullptr);
+        bool * out_need_blob_reload = nullptr,
+        std::vector<float> * out_last_h_nextn = nullptr);
+
+// Memory-level entry point sharing the exact production injection and hydrated-cache path
+// (used by unit/integration tests when ctx is unavailable; delta_pos > 0 requires ctx != nullptr).
+bool mongrelkv_inject_page_into_memory(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        llama_memory_t mem,
+        llama_seq_id seq_id,
+        const mongrelkv_stored_page & page,
+        const mongrelkv_inject_options & opts,
+        mongrelkv_hydrated_cache * hydrated_cache,
+        mongrelkv_inject_stats * out_stats,
+        std::string & err,
+        bool * out_kv_full = nullptr,
+        bool * out_need_blob_reload = nullptr,
+        std::vector<float> * out_last_h_nextn = nullptr);
 
 // Extract a live sequence's state from ctx and encode into the model's canonical page format:
 // - Bolt / pure-attention -> MKKV v2 (scope_id=4 Bolt {5,11,17,23}, scope_id=8 generic_global pure-GQA, scope_id=9 generic_mla K-only MLA; GQA presets: "lastq8_restq4", "l23q8_restq4", "bf16", "int8", "int4"; MLA presets: "int8", "bf16", 4-bit rejected unless LLAMA_MONGRELKV_ALLOW_MLA_INT4=1).
 // - Cascade 3 hybrid -> CHSP v1/v2 (presets: "chsp_k8v4_l5k4v8", "chsp_k8v4_l5k4v8_rec8", "chsp_v1", "chsp_v2_int8", "chsp_v2_bf16").
-// - Qwen4 hybrid -> MHSP v1/v2 (presets: "mhsp_v2_k4v8_l35q8_rec8", "mhsp_v1", "mhsp_v2_int8", "mhsp_v2_bf16"; prefix_tokens with len == n_tokens required for PLE and prefix_token_sha256).
+// - Qwen4 hybrid -> MHSP v1/v2 (presets: "mhsp_v2_k4v8_l35q8_rec8", "mhsp_v1", "mhsp_v2_int8", "mhsp_v2_bf16"; prefix_tokens with len == n_tokens required for PLE and prefix_token_sha256; optional finite last_h_nextn of length hc * hidden populates MHSP last_h_nextn for MTP carryover).
 bool mongrelkv_extract_from_context(
         const struct llama_model * model,
         struct llama_context * ctx,
@@ -1101,7 +1120,9 @@ bool mongrelkv_extract_from_context(
         const std::vector<llama_token> & prefix_tokens,
         std::vector<uint8_t> & out_blob,
         mongrelkv_page_summary * out_summary,
-        std::string & err);
+        std::string & err,
+        const float * last_h_nextn = nullptr,
+        size_t last_h_nextn_elems = 0);
 
 // Thread-safe, bounded, namespace-partitioned in-memory store for resident MongrelKV pages (supports MKKV v1/v2, CHSP v1/v2, and MHSP v1/v2).
 // Note: tenant_id partitions handles into logical namespaces within a trusted single-service deployment; llama-server's API key authorizes access to the service rather than binding independent per-tenant authentication principals.

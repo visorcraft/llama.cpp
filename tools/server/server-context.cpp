@@ -506,6 +506,10 @@ struct server_slot {
 
         mem.seq_rm(id, -1, -1);
 
+        if (spec) {
+            common_speculative_reset_seq(spec, id);
+        }
+
         prompt.clear();
 
         shares_cells            = false;
@@ -576,11 +580,10 @@ struct server_slot {
         n_tokens_donor = 0;
         n_tokens_split = -1;
 
-        if (can_speculate()) {
-            spec_draft.clear();
-            spec_i_batch.clear();
-            spec_ckpt.clear();
-        }
+        spec_draft.clear();
+        spec_draft_q.clear();
+        spec_i_batch.clear();
+        spec_ckpt.clear();
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
@@ -729,10 +732,13 @@ struct server_slot {
     }
 
     bool can_speculate() const {
-        if (mkkv_injected || kv_pos_offset > 0 || (task && task->has_mongrel_kv())) {
+        if (!spec) {
             return false;
         }
-        return !!spec;
+        if (mkkv_injected || kv_pos_offset > 0 || (task && task->has_mongrel_kv())) {
+            return ctx_dft != nullptr && common_speculative_supports_mongrelkv_draft_ctx(spec);
+        }
+        return true;
     }
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
@@ -759,7 +765,7 @@ struct server_slot {
         // determine the max draft that fits the current slot state
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
-        int n_draft_max = n_ctx - prompt.n_tokens() - 2;
+        int n_draft_max = n_ctx - total_kv_tokens() - 2;
 
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
@@ -803,7 +809,7 @@ struct server_slot {
                     sampled, n_ctx, prompt.n_tokens(), truncated);
         } else {
             SLT_DBG(*this, "generate_draft: id=%d, #tokens=%zu, #draft=%zu, pos_next=%d\n",
-                    sampled, prompt.tokens.size(), spec_draft.size(), prompt.tokens.pos_next());
+                    sampled, prompt.tokens.size(), spec_draft.size(), pos_next());
 
             GGML_ASSERT(spec_i_batch.empty());
 
@@ -812,7 +818,7 @@ struct server_slot {
                 spec_i_batch.push_back(batch.size() + i + 1);
             }
 
-            auto pos0 = prompt.tokens.pos_next();
+            auto pos0 = pos_next();
 
             add_ok &= batch.add(id, sampled, pos0++, true, false);
             for (auto token : spec_draft) {
@@ -1289,6 +1295,13 @@ public:
         return ctx_dft != nullptr;
     }
 
+    bool supports_mongrelkv_with_spec() const {
+        if (ctx_dft == nullptr) {
+            return true;
+        }
+        return spec != nullptr && common_speculative_supports_mongrelkv_draft_ctx(spec.get());
+    }
+
     bool has_active_lora_for_task(const server_task & task) const {
         const auto loras = get_task_lora(task);
         for (const auto & la : loras) {
@@ -1424,6 +1437,7 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
+    size_t gen_rr_cursor = 0;
 
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
@@ -2630,7 +2644,7 @@ private:
         return true;
     }
 
-    bool process_token(completion_token_output & result, server_slot & slot) {
+    bool process_token(completion_token_output & result, server_slot & slot, int32_t n_pending_emit = 0) {
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
@@ -2681,13 +2695,15 @@ private:
         }
 
         // if context shifting is disabled (or slot carries injected MongrelKV), make sure that we don't run out of context
-        if ((!params_base.ctx_shift || slot.mkkv_injected) && slot.total_kv_tokens() + 1 >= slot.n_ctx) {
+        // subtract n_pending_emit so accepted speculative groups check the logical position of the token currently being emitted
+        const int32_t effective_kv_tokens = std::max<int32_t>(0, slot.total_kv_tokens() - n_pending_emit);
+        if ((!params_base.ctx_shift || slot.mkkv_injected) && effective_kv_tokens + 1 >= slot.n_ctx) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
 
-            SLT_DBG(slot, "stopped due to running out of context capacity, total_kv_tokens = %d, prompt.n_tokens() = %d, task.n_tokens = %d, n_gen = %d, n_ctx = %d\n",
-                    slot.total_kv_tokens(), slot.prompt.n_tokens(), slot.task->n_tokens(), (int) slot.stats.n_gen, slot.n_ctx);
+            SLT_DBG(slot, "stopped due to running out of context capacity, effective_kv_tokens = %d, total_kv_tokens = %d, prompt.n_tokens() = %d, task.n_tokens = %d, n_gen = %d, n_ctx = %d\n",
+                    effective_kv_tokens, slot.total_kv_tokens(), slot.prompt.n_tokens(), slot.task->n_tokens(), (int) slot.stats.n_gen, slot.n_ctx);
         }
 
         // check the limits
@@ -4433,31 +4449,81 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
-        // determine which slots are generating and drafting
-        iterate(slots, [&](server_slot & slot) {
+        // bound generating + speculative verification entries to the single-view n_batch capacity
+        // so handle_last_sampled_token() never overflows server_batch and post_decode() never splits a verification group
+        const int32_t gen_batch_cap = spec
+            ? (int32_t) llama_n_batch(ctx_tgt)
+            : std::max<int32_t>((int32_t) llama_n_batch(ctx_tgt), params_base.n_parallel);
+        int32_t gen_batch_reserved = 0;
+
+        struct draft_candidate {
+            server_slot * slot;
+            int32_t       want_max;
+            int32_t       alloc_max;
+        };
+        std::vector<draft_candidate> draft_candidates;
+
+        // determine which slots are generating and reserve mandatory sampled / replay entries first
+        // using round-robin admission so deferred slots cannot starve when n_batch is tight or mixed
+        // prepare audio stream rows first so can_batch_with() and base_entries see actual inp_embd rows
+        std::vector<int32_t> gen_base_entries(slots.size(), 0);
+        for (size_t i = 0; i < slots.size(); ++i) {
+            auto & slot = slots[i];
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
-                return;
+                continue;
             }
-
-            if (slot.audio_stream && !slot_audio_step(slot)) {
-                return; // waiting for audio, or the stream ended
+            try {
+                if (slot.audio_stream && !slot_audio_step(slot)) {
+                    continue; // waiting for audio, or the stream ended
+                }
+            } catch (const std::exception & e) {
+                SLT_ERR(slot, "got exception: %s\n", e.what());
+                send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
+                slot.release();
+                continue;
             }
+            int32_t base_entries = 1;
+            if (!slot.spec_draft.empty()) {
+                base_entries = 1 + (int32_t) slot.spec_draft.size();
+            } else if (!slot.inp_embd.empty() && batch.n_embd > 0) {
+                base_entries = std::max<int32_t>(1, (int32_t) (slot.inp_embd.size() / (size_t) batch.n_embd));
+            }
+            gen_base_entries[i] = base_entries;
+        }
 
-            // check if we can batch this slot with the previous one
+        std::vector<size_t> oversized_idx;
+        const std::vector<size_t> admitted_idx = server_sched_admit_generating(
+            slots.size(),
+            gen_rr_cursor,
+            gen_batch_cap,
+            gen_base_entries,
+            [&](size_t first_idx, size_t cand_idx) {
+                return slots[first_idx].can_batch_with(slots[cand_idx]);
+            },
+            gen_batch_reserved,
+            &oversized_idx);
+
+        for (size_t idx : oversized_idx) {
+            auto & slot = slots[idx];
+            const std::string err = string_format(
+                    "generating step requires %d batch entries, exceeding batch capacity %d",
+                    gen_base_entries[idx], gen_batch_cap);
+            SLT_ERR(slot, "%s\n", err.c_str());
+            send_error(slot, err, ERROR_TYPE_SERVER);
+            slot.release();
+        }
+
+        for (size_t idx : admitted_idx) {
+            auto & slot = slots[idx];
             if (!slot_batched) {
                 slot_batched = &slot;
-            } else if (!slot_batched->can_batch_with(slot)) {
-                return;
             }
-
             generating.push_back(&slot);
 
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
-                const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
-
                 const int n_draft_max = slot.get_n_draft_max();
 
                 if (n_draft_max > 0) {
@@ -4473,37 +4539,78 @@ private:
                         }
                     } else {
                         GGML_ASSERT(slot.spec_i_batch.empty());
-
-                        slot.spec_ckpt.update_pos(
-                                slot.prompt.n_tokens(),
-                                llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
-                                llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
-
-                        if (use_ckpt_dft) {
-                            slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        const int32_t spec_n_max = common_speculative_n_max(spec.get());
+                        const int32_t want_max = spec_n_max > 0 ? std::min<int32_t>(n_draft_max, spec_n_max) : n_draft_max;
+                        if (want_max > 0) {
+                            draft_candidates.push_back({ &slot, want_max, 0 });
                         }
-
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
-
-                        const bool spec_reject = slot.use_spec_rejection();
-
-                        common_speculative_get_draft_params(spec.get(), slot.id) = {
-                            /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
-                            /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
-                            /* .result   = */ &slot.spec_draft,
-                            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp     = */ slot.task->params.sampling.temp,
-                            /* .seed     = */ slot.task->params.sampling.seed,
-                        };
-
-                        drafting.push_back(&slot);
                     }
                 }
             }
-        });
+        }
+
+        // distribute remaining single-view batch budget fairly across drafting candidates
+        if (spec && !draft_candidates.empty()) {
+            int32_t draft_budget = std::max<int32_t>(0, gen_batch_cap - gen_batch_reserved);
+            while (draft_budget > 0) {
+                int32_t n_needing = 0;
+                for (const auto & dc : draft_candidates) {
+                    if (dc.alloc_max < dc.want_max) {
+                        ++n_needing;
+                    }
+                }
+                if (n_needing == 0) {
+                    break;
+                }
+                const int32_t share = std::max<int32_t>(1, draft_budget / n_needing);
+                for (auto & dc : draft_candidates) {
+                    if (draft_budget <= 0) {
+                        break;
+                    }
+                    if (dc.alloc_max >= dc.want_max) {
+                        continue;
+                    }
+                    const int32_t add = std::min<int32_t>({ share, dc.want_max - dc.alloc_max, draft_budget });
+                    dc.alloc_max += add;
+                    draft_budget -= add;
+                }
+            }
+
+            const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+            for (const auto & dc : draft_candidates) {
+                if (dc.alloc_max <= 0) {
+                    continue;
+                }
+                server_slot & slot = *dc.slot;
+
+                slot.spec_ckpt.update_pos(
+                        slot.prompt.n_tokens(),
+                        llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
+                        llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
+
+                if (use_ckpt_dft) {
+                    slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                }
+
+                slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+
+                const bool spec_reject = slot.use_spec_rejection();
+
+                common_speculative_get_draft_params(spec.get(), slot.id) = {
+                    /* .drafting = */ true,
+                    /* .n_max    = */ dc.alloc_max,
+                    /* .pos0     = */ slot.pos_next(),
+                    /* .id_last  = */ slot.sampled,
+                    /* .prompt   = */ &slot.spec_prompt,
+                    /* .result   = */ &slot.spec_draft,
+                    /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                    /* .temp     = */ slot.task->params.sampling.temp,
+                    /* .seed     = */ slot.task->params.sampling.seed,
+                };
+
+                drafting.push_back(&slot);
+            }
+        }
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
@@ -4544,6 +4651,7 @@ private:
                     //const int64_t t_start = ggml_time_us();
 
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    common_speculative_get_state(spec.get(), slot.id, ckpt.data_spec);
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -4713,9 +4821,9 @@ private:
                             }
 
                             if (slot.task->has_mongrel_kv()) {
-                                if (ctx_dft != nullptr) {
+                                if (!supports_mongrelkv_with_spec()) {
                                     send_error(slot,
-                                               "MongrelKV injection cannot be combined with draft-context speculative decoding",
+                                               "MongrelKV injection cannot be combined with non-MTP draft-context speculative decoding",
                                                ERROR_TYPE_INVALID_REQUEST);
                                     slot.release();
                                     return;
@@ -4751,6 +4859,8 @@ private:
                                 inj_opts.prevalidated_numeric  = page_ptr->numeric_verified;
 
                                 mongrelkv_inject_stats inj_stats;
+                                std::vector<float> inj_last_h_nextn;
+                                std::vector<float> * nextn_out = slot.can_speculate() ? &inj_last_h_nextn : nullptr;
                                 std::string inj_err;
                                 bool kv_full = false;
                                 bool need_blob_reload = false;
@@ -4764,7 +4874,8 @@ private:
                                         &inj_stats,
                                         inj_err,
                                         &kv_full,
-                                        &need_blob_reload);
+                                        &need_blob_reload,
+                                        nextn_out);
                                 if (!injected && need_blob_reload && !slot.task->mkkv_page_path.empty()) {
                                     // Reload verified bytes from disk and retry if the hydrated entry was evicted or invalidated while queued.
                                     std::shared_ptr<const mongrelkv_stored_page> reloaded_page;
@@ -4802,7 +4913,8 @@ private:
                                                 &inj_stats,
                                                 inj_err,
                                                 &kv_full,
-                                                &need_blob_reload);
+                                                &need_blob_reload,
+                                                nextn_out);
                                     }
                                 }
                                 while (!injected && kv_full && try_clear_idle_slots()) {
@@ -4819,7 +4931,8 @@ private:
                                             &inj_stats,
                                             inj_err,
                                             &kv_full,
-                                            &need_blob_reload);
+                                            &need_blob_reload,
+                                            nextn_out);
                                 }
                                 if (!injected) {
                                     SLT_ERR(slot, "MongrelKV injection failed: %s\n", inj_err.c_str());
@@ -4827,6 +4940,22 @@ private:
                                                kv_full ? ERROR_TYPE_UNAVAILABLE : ERROR_TYPE_INVALID_REQUEST);
                                     slot.release();
                                     return;
+                                }
+
+                                if (slot.can_speculate() && page_ptr->format == MONGRELKV_FORMAT_MHSP) {
+                                    const int32_t exp_nextn = llama_model_n_embd_nextn(model_tgt);
+                                    if (exp_nextn <= 0 || inj_last_h_nextn.size() != (size_t) exp_nextn) {
+                                        SLT_ERR(slot, "MongrelKV MHSP last_h_nextn width (%zu) mismatches model n_embd_nextn (%d)\n",
+                                                inj_last_h_nextn.size(), exp_nextn);
+                                        slot.prompt_clear();
+                                        send_error(slot, "MongrelKV MHSP last_h_nextn width mismatches MTP model n_embd_nextn",
+                                                   ERROR_TYPE_INVALID_REQUEST);
+                                        slot.release();
+                                        return;
+                                    }
+                                    std::vector<uint8_t> state_bytes(inj_last_h_nextn.size() * sizeof(float));
+                                    std::memcpy(state_bytes.data(), inj_last_h_nextn.data(), state_bytes.size());
+                                    common_speculative_set_state(spec.get(), slot.id, state_bytes);
                                 }
 
                                 slot.kv_pos_offset           = slot.task->mkkv_pos_offset + (llama_pos) inj_stats.n_tokens;
@@ -5533,22 +5662,40 @@ private:
         });
 
         if (ret != 0) {
+            const int32_t cur_view = std::max<int32_t>(1, std::min<int32_t>(n_batch, (int32_t) batch.view.size()));
+
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
             // get a cell and no smaller batch can fit: make room by pausing a request.
-            // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
+            // A smaller batch may split the drafts of a slot, which is not supported, so with speculative decoding
             // a request is paused at the first failure
             // TODO: should a request be paused before n_batch is halved down to 1?
-            if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified && (n_batch == 1 || spec)) {
+            if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified && (cur_view <= 1 || spec)) {
                 // idle slots keep their cells until the next task, free them before pausing a running request
                 if (try_clear_idle_slots() || preempt_slot(off)) {
                     return false; // retry, cells were freed
                 }
             }
 
+            if (ret == 1 && try_clear_idle_slots()) {
+                return false; // retry with unchanged n_batch after freeing an idle slot
+            }
+
+            // never halve the failing view in a way that splits an active speculative verification group;
+            // groups wholly before or wholly after off + cur_view / 2 remain intact across sub-batches
+            bool spec_group_would_split = false;
+            if (ret == 1 && spec) {
+                for (const auto & slot : slots) {
+                    if (server_spec_retry_would_split_group(slot.spec_i_batch, off, cur_view)) {
+                        spec_group_would_split = true;
+                        break;
+                    }
+                }
+            }
+
             {
                 std::string err;
 
-                if (n_batch == 1 && ret == 1) {
+                if (ret == 1 && (cur_view <= 1 || spec_group_would_split)) {
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
                     //       need to remove the tokens from the current batch too
                     err = "Context size has been exceeded.";
@@ -5584,10 +5731,8 @@ private:
                 }
             }
 
-            // retry with half the batch size to try to find a free slot in the KV cache
-            if (!try_clear_idle_slots()) {
-                n_batch /= 2;
-            }
+            // retry with half the failing view size to try to find a free slot in the KV cache
+            n_batch = cur_view / 2;
 
             SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
 
@@ -5615,8 +5760,11 @@ private:
         }
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
+        // require the parent's final prompt token (slot.i_batch) to be inside this decoded view so a
+        // retry sub-batch cannot prematurely copy an incomplete parent prompt to waiting children
         for (auto & slot : slots) {
-            if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent()) {
+            if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent() &&
+                    slot.i_batch >= off && slot.i_batch < off + (int32_t) batch.view.size()) {
                 std::vector<server_slot *> children;
                 for (auto & other : slots) {
                     if (other.state == SLOT_STATE_WAIT_OTHER && slot.task->id == other.task->id_parent) {
@@ -5648,13 +5796,14 @@ private:
             return idx >= off && idx < off + n_batch_tokens;
         };
 
-        // TODO @ngxson : it's tricky to make sub-batch compatible with common_sampler_sample_and_accept_n,
-        // so for now we will throw an error in this case: https://github.com/ggml-org/llama.cpp/issues/24840
+        // Every speculative verification group must lie wholly inside [off, off + n_batch_tokens)
+        // or wholly after off + n_batch_tokens (deferred until its own sub-batch view is decoded).
         iterate(slots, [&](server_slot & slot) {
-            for (auto & i : slot.spec_i_batch) {
-                if (!is_inside_view(i)) {
-                    throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
-                }
+            const auto st = server_spec_classify_view(slot.spec_i_batch, off, n_batch_tokens);
+            if (st == SERVER_SPEC_VIEW_SPLIT || st == SERVER_SPEC_VIEW_STALE) {
+                throw std::runtime_error(string_format(
+                        "speculative batch group [%d, %d] is split or stale for sub-batch [%d, %d)",
+                        slot.spec_i_batch.front(), slot.spec_i_batch.back(), off, off + n_batch_tokens));
             }
         });
 
@@ -5769,13 +5918,19 @@ private:
                 return;
             }
 
+            // groups belonging to a subsequent sub-batch stay untouched until their own view is decoded
+            if (server_spec_classify_view(slot.spec_i_batch, off, n_batch_tokens) != SERVER_SPEC_VIEW_INSIDE) {
+                return;
+            }
+
             // save the original draft size
             const size_t n_draft = slot.spec_draft.size();
 
             GGML_ASSERT(n_draft > 0);
 
-            // batch indices of the draft tokens, used to get the token probabilities below
+            // convert absolute batch indices to view-relative indices for sampling and token probs
             auto spec_i_batch = std::move(slot.spec_i_batch);
+            server_spec_to_view_relative(spec_i_batch, off);
 
             // verify and try to accept the draft
             {
@@ -5832,6 +5987,10 @@ private:
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                         }
 
+                        if (!ckpt.data_spec.empty()) {
+                            common_speculative_set_state(spec.get(), slot.id, ckpt.data_spec);
+                        }
+
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
@@ -5879,7 +6038,7 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            slot.mem.seq_rm(slot.id, slot.pos_next(), -1);
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
@@ -5895,7 +6054,8 @@ private:
 
                 slot.stats.n_gen += 1;
 
-                if (!process_token(result, slot)) {
+                const int32_t n_pending_emit = (int32_t) (ids.size() - 1 - i);
+                if (!process_token(result, slot, n_pending_emit)) {
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
@@ -6086,7 +6246,7 @@ server_context_meta server_context::get_meta() const {
     mongrelkv_get_model_layers(impl->model_tgt, mkkv_attn_layers, mkkv_recr_layers);
     llama_memory_t mkkv_mem = impl->ctx_tgt ? llama_get_memory(impl->ctx_tgt) : nullptr;
     const bool mkkv_ok = mongrelkv_model_is_compatible(impl->model_tgt)
-                         && impl->ctx_dft == nullptr
+                         && impl->supports_mongrelkv_with_spec()
                          && llama_memory_supports_sparse_kv(mkkv_mem);
     const bool mkkv_hybrid = mkkv_ok && llama_memory_supports_hybrid_state(mkkv_mem);
     std::string mkkv_fmt = mkkv_ok ? mongrelkv_model_format_name(impl->model_tgt, mkkv_mem) : std::string();
@@ -6700,8 +6860,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 if (!task.params.lora.empty()) {
                     throw std::invalid_argument("MongrelKV injection cannot be combined with per-request LoRA adapters");
                 }
-                if (ctx_server.has_draft_context()) {
-                    throw std::invalid_argument("MongrelKV injection cannot be combined with draft-context speculative decoding");
+                if (!ctx_server.supports_mongrelkv_with_spec()) {
+                    throw std::invalid_argument("MongrelKV injection cannot be combined with non-MTP draft-context speculative decoding");
                 }
                 const int64_t total_req_pos = (int64_t) req_mkkv_pos_offset + (int64_t) req_mkkv_page->n_tokens + (int64_t) task.n_tokens();
                 if (total_req_pos >= (int64_t) meta->slot_n_ctx) {

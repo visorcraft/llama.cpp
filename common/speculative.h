@@ -95,9 +95,19 @@ void common_speculative_draft(common_speculative * spec);
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
-// (optional) get/set internal state
+// (optional) get/set/reset internal per-sequence state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+void common_speculative_reset_seq(common_speculative * spec, llama_seq_id seq_id);
+
+// returns true iff spec uses a dedicated-memory MTP draft context compatible with MongrelKV injection
+// (fail-closed for non-MTP draft contexts such as draft-simple, eagle3, dfly, dflash*, stateful n-grams, and shared-memory MTP)
+bool common_speculative_supports_mongrelkv_draft_ctx(const common_speculative * spec);
+
+// pure policy helper used by common_speculative_supports_mongrelkv_draft_ctx() and unit tests
+bool common_speculative_types_support_mongrelkv_draft_ctx(
+        const std::vector<enum common_speculative_type> & types,
+        bool mtp_has_dedicated_draft_ctx);
 
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);

@@ -214,9 +214,11 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
-    // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
+    // (optional) serialize/restore/reset per-seq internal state (e.g. eagle3's deferred boundary, MTP pending_h).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+    virtual void reset_seq(llama_seq_id /*seq_id*/) {}
+    virtual bool supports_mongrelkv_draft_ctx() const { return false; }
 };
 
 struct common_speculative_impl_draft_dfly final : public common_speculative_impl {
@@ -423,6 +425,10 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             auto & dp = dparams[seq_id];
 
             if (!dp.drafting) {
+                continue;
+            }
+
+            if (dp.n_max == 0) {
                 continue;
             }
 
@@ -945,7 +951,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 result.push_back(id);
 
-                if (params.n_max <= (int) result.size()) {
+                const int32_t eff_n_max = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
+                if (eff_n_max <= (int32_t) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2380,6 +2387,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
+            if (dp.n_max == 0) {
+                continue;
+            }
+
             n_drafting++;
             drafting[seq_id] = true;
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
@@ -2477,7 +2488,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                const int32_t eff_n_max = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
+                if (eff_n_max <= (int32_t) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2573,6 +2585,35 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+        verify_h_rows[seq_id] = 0;
+        verify_row0[seq_id]   = -1;
+        verify_h[seq_id].clear();
+        i_last[seq_id]        = -1;
+        if (chain_heads) {
+            chain_h[seq_id].clear();
+        }
+    }
+
+    void reset_seq(llama_seq_id seq_id) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+        verify_h_rows[seq_id] = 0;
+        verify_row0[seq_id]   = -1;
+        verify_h[seq_id].clear();
+        i_last[seq_id]        = -1;
+        if (chain_heads) {
+            chain_h[seq_id].clear();
+        }
+        if (smpls[seq_id]) {
+            common_sampler_reset(smpls[seq_id].get());
+        }
+    }
+
+    bool supports_mongrelkv_draft_ctx() const override {
+        return !is_mem_shared && params.ctx_dft != nullptr;
     }
 };
 
@@ -3857,6 +3898,67 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
     for (auto & impl : spec->impls) {
         impl->set_state(seq_id, data);
     }
+}
+
+void common_speculative_reset_seq(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    if (seq_id >= 0 && (size_t) seq_id < spec->impl_last.size()) {
+        spec->impl_last[seq_id] = nullptr;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->reset_seq(seq_id);
+    }
+}
+
+bool common_speculative_types_support_mongrelkv_draft_ctx(
+        const std::vector<enum common_speculative_type> & types,
+        bool mtp_has_dedicated_draft_ctx) {
+    if (types.empty()) {
+        return false;
+    }
+
+    bool has_mtp = false;
+    for (common_speculative_type t : types) {
+        switch (t) {
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+                if (!mtp_has_dedicated_draft_ctx) {
+                    return false;
+                }
+                has_mtp = true;
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+                // stateless suffix-only n-gram drafter; does not own ctx_dft or persist cross-request state
+                break;
+            default:
+                // fail closed for any non-MTP draft-context or stateful n-gram implementation
+                // (draft-simple, eagle3, dfly, dflash*, dspark, lilicorr, ngram-mod, ngram-cache, ngram-map-*)
+                return false;
+        }
+    }
+
+    return has_mtp;
+}
+
+bool common_speculative_supports_mongrelkv_draft_ctx(const common_speculative * spec) {
+    if (spec == nullptr || spec->impls.empty()) {
+        return false;
+    }
+
+    std::vector<common_speculative_type> types;
+    types.reserve(spec->impls.size());
+    bool mtp_dedicated = true;
+    for (const auto & impl : spec->impls) {
+        types.push_back(impl->type);
+        if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP && !impl->supports_mongrelkv_draft_ctx()) {
+            mtp_dedicated = false;
+        }
+    }
+
+    return common_speculative_types_support_mongrelkv_draft_ctx(types, mtp_dedicated);
 }
 
 void common_speculative_print_stats(const common_speculative * spec) {

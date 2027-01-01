@@ -294,3 +294,144 @@ struct server_slot_sched {
     // n_release: number of released requests so far, n_ctx: size of the KV cache in tokens
     bool can_resume(const std::vector<server_slot_info> & slots, int id_slot, uint64_t n_release, int32_t n_ctx) const;
 };
+
+// Returns true if halving a failing decode view [off, off + cur_view) to [off, off + cur_view / 2)
+// would split an active speculative verification group across the retry boundary.
+// Groups wholly before or wholly after boundary = off + cur_view / 2 are safe.
+inline bool server_spec_retry_would_split_group(
+        const std::vector<int32_t> & spec_i_batch,
+        int32_t off,
+        int32_t cur_view) {
+    if (spec_i_batch.empty()) {
+        return false;
+    }
+    int32_t g_beg = spec_i_batch[0];
+    int32_t g_end = spec_i_batch[0];
+    for (int32_t idx : spec_i_batch) {
+        if (idx < g_beg) {
+            g_beg = idx;
+        }
+        if (idx > g_end) {
+            g_end = idx;
+        }
+    }
+    if (g_end < off || g_beg >= off + cur_view) {
+        return false; // group does not overlap the failing view
+    }
+    const int32_t halved = cur_view / 2;
+    if (halved <= 0) {
+        return true;
+    }
+    const int32_t boundary = off + halved;
+    return g_beg < boundary && g_end >= boundary;
+}
+
+enum server_spec_view_status {
+    SERVER_SPEC_VIEW_EMPTY  = 0, // no speculative indices
+    SERVER_SPEC_VIEW_INSIDE = 1, // every index lies inside [off, off + n_batch_tokens)
+    SERVER_SPEC_VIEW_DEFER  = 2, // every index lies at or after off + n_batch_tokens (belongs to a later sub-batch)
+    SERVER_SPEC_VIEW_SPLIT  = 3, // indices straddle a sub-batch boundary
+    SERVER_SPEC_VIEW_STALE  = 4, // every index lies before off (missed an earlier sub-batch)
+};
+
+// Classify a slot's speculative verification indices relative to the decoded sub-batch view [off, off + n_batch_tokens).
+inline server_spec_view_status server_spec_classify_view(
+        const std::vector<int32_t> & spec_i_batch,
+        int32_t off,
+        int32_t n_batch_tokens) {
+    if (spec_i_batch.empty()) {
+        return SERVER_SPEC_VIEW_EMPTY;
+    }
+    const int32_t view_end = off + n_batch_tokens;
+    size_t n_before = 0;
+    size_t n_inside = 0;
+    size_t n_after  = 0;
+    for (int32_t idx : spec_i_batch) {
+        if (idx < off) {
+            ++n_before;
+        } else if (idx < view_end) {
+            ++n_inside;
+        } else {
+            ++n_after;
+        }
+    }
+    if (n_inside == spec_i_batch.size()) {
+        return SERVER_SPEC_VIEW_INSIDE;
+    }
+    if (n_after == spec_i_batch.size()) {
+        return SERVER_SPEC_VIEW_DEFER;
+    }
+    if (n_before == spec_i_batch.size()) {
+        return SERVER_SPEC_VIEW_STALE;
+    }
+    return SERVER_SPEC_VIEW_SPLIT;
+}
+
+// Convert absolute batch verification indices to view-relative indices for sampling/logits lookup.
+inline void server_spec_to_view_relative(std::vector<int32_t> & spec_i_batch, int32_t off) {
+    for (int32_t & idx : spec_i_batch) {
+        idx -= off;
+    }
+}
+
+// Starvation-free round-robin generation slot admission under a bounded batch budget.
+// Rotates starting from rr_cursor; if any ready generating slot is deferred (due to batch
+// incompatibility or gen_batch_cap), advances rr_cursor to the first deferred slot so it is
+// visited first on the next iteration. Any single slot whose mandatory base_entries exceeds
+// gen_batch_cap is rejected and appended to out_oversized (never admitted, avoiding batch overflow).
+template <typename CanBatchFn>
+inline std::vector<size_t> server_sched_admit_generating(
+        size_t n_slots,
+        size_t & rr_cursor,
+        int32_t gen_batch_cap,
+        const std::vector<int32_t> & base_entries,
+        CanBatchFn && can_batch_with,
+        int32_t & out_reserved,
+        std::vector<size_t> * out_oversized = nullptr) {
+    std::vector<size_t> admitted;
+    out_reserved = 0;
+    if (out_oversized) {
+        out_oversized->clear();
+    }
+    if (n_slots == 0) {
+        return admitted;
+    }
+
+    const size_t start = rr_cursor % n_slots;
+    bool has_deferred = false;
+    size_t first_deferred = 0;
+
+    for (size_t k = 0; k < n_slots; ++k) {
+        const size_t idx = (start + k) % n_slots;
+        if (idx >= base_entries.size() || base_entries[idx] <= 0) {
+            continue;
+        }
+        if (base_entries[idx] > gen_batch_cap) {
+            if (out_oversized) {
+                out_oversized->push_back(idx);
+            }
+            continue;
+        }
+        if (!admitted.empty() && !can_batch_with(admitted.front(), idx)) {
+            if (!has_deferred) {
+                has_deferred = true;
+                first_deferred = idx;
+            }
+            continue;
+        }
+        if (out_reserved + base_entries[idx] > gen_batch_cap) {
+            if (!has_deferred) {
+                has_deferred = true;
+                first_deferred = idx;
+            }
+            continue;
+        }
+        admitted.push_back(idx);
+        out_reserved += base_entries[idx];
+    }
+
+    if (has_deferred) {
+        rr_cursor = first_deferred;
+    }
+    return admitted;
+}

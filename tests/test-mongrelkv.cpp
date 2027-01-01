@@ -1,6 +1,8 @@
 #include "server-mongrelkv.h"
 #include "server-slot-sched.h"
+#include "speculative.h"
 #include "llama-kv-cache.h"
+#include "llama-memory-hybrid.h"
 #include "llama-model.h"
 #include "hash/hash.h"
 #include "ggml.h"
@@ -643,6 +645,14 @@ static int capture_from_model(
         return 1;
     }
 
+    // Enable masked NextN output on MHSP models so extracted pages carry exact last_h_nextn for MTP
+    const int32_t nextn_dim = llama_model_n_embd_nextn(model);
+    const bool is_mhsp = (mongrelkv_model_format_name(model, llama_get_memory(ctx)) == "mhsp");
+    const bool want_nextn = is_mhsp && nextn_dim > 0;
+    if (want_nextn) {
+        llama_set_embeddings_nextn(ctx, true, /*masked*/ true);
+    }
+
     // Prefill document tokens in chunks of n_batch
     llama_batch_ext * batch = llama_batch_ext_init(ctx);
     if (!batch) {
@@ -683,11 +693,20 @@ static int capture_from_model(
 
     // Extract canonical page (Bolt MKKV v2, Cascade 3 CHSP v1/v2, or Qwen4 MHSP v1/v2)
     const uint32_t n_tokens = static_cast<uint32_t>(tokens.size());
+    const float * nextn_ptr = want_nextn ? llama_get_embeddings_nextn_ith(ctx, -1) : nullptr;
+    if (want_nextn && nextn_ptr == nullptr) {
+        std::fprintf(stderr, "MHSP capture failed: NextN hidden state unavailable after prefill\n");
+        llama_free(ctx);
+        llama_model_free(model);
+        llama_backend_free();
+        return 1;
+    }
+    const size_t nextn_elems = nextn_ptr ? static_cast<size_t>(nextn_dim) : 0u;
     std::vector<uint8_t> blob;
     mongrelkv_page_summary summary;
     std::string err;
     if (!mongrelkv_extract_from_context(
-            model, ctx, 0, n_tokens, quant_preset, tokens, blob, &summary, err)) {
+            model, ctx, 0, n_tokens, quant_preset, tokens, blob, &summary, err, nextn_ptr, nextn_elems)) {
         std::fprintf(stderr, "mongrelkv_extract_from_context failed: %s\n", err.c_str());
         llama_free(ctx);
         llama_model_free(model);
@@ -4583,6 +4602,452 @@ static void test_direct_confined_file_read_and_byte_buf() {
     }
 }
 
+static void test_mtp_speculative_gating_and_nextn_carryover() {
+    // 1. Fail-closed speculative draft-ctx gating helpers (null, standalone n-grams, and mixed MTP + companion matrices).
+    CHECK(!common_speculative_supports_mongrelkv_draft_ctx(nullptr),
+          "nullptr spec must not claim MTP draft-ctx MongrelKV support");
+    common_speculative_reset_seq(nullptr, 0);
+
+    CHECK(!common_speculative_types_support_mongrelkv_draft_ctx({}, true),
+          "empty speculative type list must fail closed");
+    CHECK(common_speculative_types_support_mongrelkv_draft_ctx({ COMMON_SPECULATIVE_TYPE_DRAFT_MTP }, true),
+          "dedicated-memory DRAFT_MTP alone must be admitted");
+    CHECK(!common_speculative_types_support_mongrelkv_draft_ctx({ COMMON_SPECULATIVE_TYPE_DRAFT_MTP }, false),
+          "shared-memory DRAFT_MTP (is_mem_shared) must be rejected fail-closed");
+    CHECK(common_speculative_types_support_mongrelkv_draft_ctx(
+            { COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE }, true),
+          "dedicated DRAFT_MTP + stateless NGRAM_SIMPLE must be admitted");
+    for (common_speculative_type disallowed : {
+            COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
+            COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,
+            COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,
+            COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,
+            COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE,
+            COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,
+            COMMON_SPECULATIVE_TYPE_DRAFT_DFLY,
+            COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,
+            COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,
+            COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,
+            COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR }) {
+        CHECK(!common_speculative_types_support_mongrelkv_draft_ctx(
+                { COMMON_SPECULATIVE_TYPE_DRAFT_MTP, disallowed }, true),
+              "mixed DRAFT_MTP + stateful n-gram or non-MTP draft impl must fail closed");
+    }
+
+    for (common_speculative_type t : {
+            COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,
+            COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
+            COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,
+            COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,
+            COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V }) {
+        common_params_speculative sparams;
+        sparams.types.assign(1, t);
+        common_speculative_ptr spec(common_speculative_init(sparams, 2));
+        CHECK(spec != nullptr, "ngram spec init should succeed");
+        CHECK(!common_speculative_supports_mongrelkv_draft_ctx(spec.get()),
+              "non-MTP spec (including stateful ngram-mod/cache/map) must return false");
+        common_speculative_reset_seq(spec.get(), 0);
+        common_speculative_reset_seq(spec.get(), 1);
+        common_speculative_reset_seq(spec.get(), -1);
+        common_speculative_reset_seq(spec.get(), 99);
+    }
+
+    // 2. Hydrated cache entry preserves MHSP last_h_nextn carryover per tenant with accurate byte accounting.
+    {
+        llama_backend_init();
+        std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        m->hparams = {};
+        m->hparams.n_layer_all = 1;
+        m->hparams.n_embd_head_k_full = 32;
+        m->hparams.n_embd_head_v_full = 32;
+        m->hparams.n_head_arr.fill(1);
+        m->hparams.n_head_kv_arr.fill(1);
+        std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+        m->layers.resize(1);
+
+        llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                true /* v_trans */, false, true, 16, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        std::vector<float> k0(4 * 32, 0.25f), v0(4 * 32, -0.25f);
+        llama_kv_layer_view lv = { 0, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+        CHECK(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, 4, &lv, 1) == 0, "seed kv for hydrated last_h_nextn test");
+        llama_memory_hydrated_snapshot * raw_snap = llama_memory_seq_capture_hydrated_snapshot(&kv, 0, 0, 4);
+        CHECK(raw_snap != nullptr, "capture hydrated snapshot for last_h_nextn test");
+        std::shared_ptr<llama_memory_hydrated_snapshot> sp(raw_snap, [](llama_memory_hydrated_snapshot * p) {
+            llama_memory_hydrated_snapshot_free(p);
+        });
+
+        mongrelkv_hydrated_cache hcache(1024u * 1024u, 4u);
+        mongrelkv_hydrated_cache_key k_a;
+        k_a.isolation_salt      = mongrelkv_make_isolation_salt("tenant-a", "salt-1");
+        k_a.sha256              = std::string(64, 'a');
+        k_a.crc32               = 0x12345678u;
+        k_a.context_geometry_fp = "qwen4_test_fp";
+        k_a.invalidation_gen    = hcache.generation();
+
+        auto entry = std::make_shared<mongrelkv_hydrated_cache_entry>();
+        entry->tenant_id    = "tenant-a";
+        entry->sha256       = k_a.sha256;
+        entry->crc32        = k_a.crc32;
+        entry->n_tokens     = 4u;
+        entry->n_layers     = 1u;
+        entry->last_h_nextn = { 0.25f, -0.5f, 1.75f, 0.0f, 3.125f, -2.25f, 0.125f, 4.5f };
+        entry->nbytes       = llama_memory_hydrated_snapshot_nbytes(sp.get()) + entry->last_h_nextn.size() * sizeof(float);
+        entry->snapshot     = sp;
+
+        CHECK(hcache.insert(k_a, entry), "hydrated cache insert with last_h_nextn must succeed");
+        auto hit = hcache.lookup(k_a);
+        CHECK(hit != nullptr, "hydrated cache lookup must hit for matching tenant");
+        CHECK(hit->last_h_nextn.size() == 8u, "hydrated cache hit must preserve last_h_nextn length");
+        CHECK(std::fabs(hit->last_h_nextn[0] - 0.25f) < 1e-7f &&
+              std::fabs(hit->last_h_nextn[4] - 3.125f) < 1e-7f &&
+              std::fabs(hit->last_h_nextn[7] - 4.5f) < 1e-7f,
+              "hydrated cache hit must preserve exact last_h_nextn values");
+        CHECK(hcache.total_bytes() == entry->nbytes, "hydrated cache bytes must include last_h_nextn payload");
+
+        // Different tenant must NOT observe tenant-a's hydrated last_h_nextn.
+        mongrelkv_hydrated_cache_key k_b = k_a;
+        k_b.isolation_salt = mongrelkv_make_isolation_salt("tenant-b", "salt-1");
+        CHECK(hcache.lookup(k_b) == nullptr, "cross-tenant lookup must miss and never leak last_h_nextn");
+    }
+
+    // 3. MHSP encode/parse roundtrip preserves exact non-zero last_h_nextn and rejects non-finite values fail-closed.
+    {
+        mongrelkv_mhsp_encode_input inp;
+        inp.rec_quant               = MONGRELKV_REC_INT8_G32;
+        inp.envelope.n_pos          = 4u;
+        inp.envelope.tmax           = 64u;
+        inp.header.hidden           = 8u;
+        inp.header.n_layers         = 2u;
+        inp.header.n_qsa            = 1u;
+        inp.header.n_gdn            = 1u;
+        inp.header.n_kv_heads       = 1u;
+        inp.header.head_dim         = 32u;
+        inp.header.idx_hd           = 4u;
+        inp.header.idx_kpool        = 2u;
+        inp.header.ple_index        = 0u;
+        inp.header.hc               = 2u;
+        inp.header.gdn_nk           = 1u;
+        inp.header.gdn_nv           = 1u;
+        inp.header.gdn_dk           = 4u;
+        inp.header.gdn_dv           = 4u;
+        inp.header.gdn_dconv        = 2u;
+        inp.header.ple_conv_k       = 2u;
+        inp.header.ple_ngram        = 1u;
+        inp.header.vocab            = 100u;
+        inp.header.kv_type          = MONGRELKV_HYBRID_KV_Q8_0;
+        inp.header.has_mtp          = 0u;
+        inp.header.enable_thinking  = 0u;
+        inp.header.reserved         = 0u;
+
+        inp.layers.resize(2);
+        inp.layers[0].row           = { 0u, MONGRELKV_MHSP_LAYER_GDN, MONGRELKV_MHSP_PRESENCE_CONV | MONGRELKV_MHSP_PRESENCE_GDN, 1u, 4u, 0u };
+        inp.layers[0].gdn_conv_f32.assign(12u, 0.125f);
+        inp.layers[0].gdn_state_f32.assign(16u, 0.25f);
+
+        inp.layers[1].row           = { 1u, MONGRELKV_MHSP_LAYER_QSA, MONGRELKV_MHSP_PRESENCE_KV | MONGRELKV_MHSP_PRESENCE_INDEXER, 2u, 2u, 0u };
+        inp.layers[1].k_f32.assign(4u * 1u * 32u, 0.5f);
+        inp.layers[1].v_f32.assign(4u * 1u * 32u, -0.5f);
+        inp.layers[1].idx_ring_f32.assign(64u * 4u, 0.0f);
+        inp.layers[1].idx_pooled_f32.assign(2u * 4u, 0.1f);
+
+        inp.ple_conv_f32.assign(16u, 0.0f);
+        inp.tok_hist = { 1, 2, 3, 4 };
+        inp.last_h_nextn_f32.resize(16u);
+        for (size_t i = 0; i < 16u; ++i) {
+            inp.last_h_nextn_f32[i] = static_cast<float>(i) * 0.375f - 2.5f;
+        }
+
+        std::vector<uint8_t> blob;
+        std::string err;
+        CHECK(mongrelkv_mhsp_encode(inp, blob, err), err.c_str());
+
+        mongrelkv_mhsp_parsed parsed;
+        CHECK(mongrelkv_mhsp_parse(blob.data(), blob.size(), parsed, err), err.c_str());
+        CHECK(mongrelkv_mhsp_validate_numeric(parsed, err), err.c_str());
+        CHECK(parsed.last_h_nextn_elems == 16u && parsed.last_h_nextn_bytes != nullptr,
+              "parsed MHSP must expose last_h_nextn slice");
+        for (size_t i = 0; i < 16u; ++i) {
+            const uint8_t * p = parsed.last_h_nextn_bytes + i * 4u;
+            const uint32_t bits = static_cast<uint32_t>(p[0]) |
+                                  (static_cast<uint32_t>(p[1]) << 8) |
+                                  (static_cast<uint32_t>(p[2]) << 16) |
+                                  (static_cast<uint32_t>(p[3]) << 24);
+            float val = 0.0f;
+            std::memcpy(&val, &bits, 4u);
+            CHECK(std::fabs(val - inp.last_h_nextn_f32[i]) < 1e-7f,
+                  "parsed MHSP last_h_nextn float mismatch");
+        }
+
+        // Non-finite wire last_h_nextn must fail closed on numeric validation (even after valid header parse).
+        {
+            std::vector<uint8_t> nan_wire = blob;
+            const size_t tail_off = nan_wire.size() - 16u * 4u;
+            // IEEE-754 quiet NaN in little-endian: 0x7FC00000
+            nan_wire[tail_off + 0] = 0x00u;
+            nan_wire[tail_off + 1] = 0x00u;
+            nan_wire[tail_off + 2] = 0xC0u;
+            nan_wire[tail_off + 3] = 0x7Fu;
+            mongrelkv_mhsp_parsed nan_parsed;
+            std::string nan_err;
+            CHECK(mongrelkv_mhsp_parse(nan_wire.data(), nan_wire.size(), nan_parsed, nan_err),
+                  "structural parse of wire NaN last_h_nextn should succeed prior to numeric scan");
+            CHECK(!mongrelkv_mhsp_validate_numeric(nan_parsed, nan_err),
+                  "MHSP numeric validation must reject wire NaN last_h_nextn fail-closed");
+        }
+
+        // Zero hc (which would yield zero-width last_h_nextn) must fail closed on both encode and parse.
+        {
+            mongrelkv_mhsp_encode_input zero_hc = inp;
+            zero_hc.header.hc = 0u;
+            zero_hc.ple_conv_f32.clear();
+            zero_hc.last_h_nextn_f32.clear();
+            std::vector<uint8_t> z_blob;
+            std::string z_err;
+            CHECK(!mongrelkv_mhsp_encode(zero_hc, z_blob, z_err),
+                  "MHSP encode must reject hc == 0 fail-closed");
+
+            // Also mutate hc field in wire header (offset 152 + 36 = 188) to 0 and confirm parse rejects it.
+            std::vector<uint8_t> z_wire = blob;
+            z_wire[188] = 0u;
+            z_wire[189] = 0u;
+            z_wire[190] = 0u;
+            z_wire[191] = 0u;
+            mongrelkv_mhsp_parsed z_parsed;
+            CHECK(!mongrelkv_mhsp_parse(z_wire.data(), z_wire.size(), z_parsed, z_err),
+                  "MHSP parse must reject hc == 0 fail-closed");
+        }
+
+        // 4. End-to-end production MHSP injection path: cold inject -> hydrated cache insert + byte accounting
+        //    -> warm hydrated reinjection -> metadata-only fast-path reinjection -> cross-tenant miss.
+        {
+            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+            m->hparams = {};
+            m->hparams.n_layer_all         = 2;
+            m->hparams.n_embd              = 8;
+            m->hparams.n_embd_head_k_full  = 32;
+            m->hparams.n_embd_head_v_full  = 32;
+            m->hparams.n_head_arr.fill(1);
+            m->hparams.n_head_kv_arr.fill(0);
+            m->hparams.n_head_kv_arr[1]    = 1;
+            m->hparams.is_recr_impl.fill(false);
+            m->hparams.is_recr_impl[0]     = true;
+            m->hparams.ssm_d_conv          = 2;
+            m->hparams.ssm_d_state         = 4;
+            m->hparams.ssm_d_inner         = 4;
+            m->hparams.ssm_dt_rank         = 1;
+            m->hparams.ssm_n_group         = 1;
+            m->hparams.dsv4_hc_mult        = 2;
+            m->hparams.n_embd_nextn_impl   = 16;
+            std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+            m->layers.resize(2);
+
+            llama_memory_hybrid hmem(
+                *m, /*no_alloc=*/false,
+                /*type_k=*/GGML_TYPE_F16, /*type_v=*/GGML_TYPE_F16, /*v_trans=*/true,
+                /*kv_size=*/64, /*n_swa=*/0, /*swa_type=*/LLAMA_SWA_TYPE_NONE,
+                /*type_r=*/GGML_TYPE_F32, /*type_s=*/GGML_TYPE_F32, /*rs_size=*/2,
+                /*n_seq_max=*/2, /*n_rs_seq=*/1, /*rs_replay=*/false,
+                /*offload=*/false, /*unified=*/true,
+                /*filter_attn=*/[](int32_t il) { return il == 1; },
+                /*filter_recr=*/[](int32_t il) { return il == 0; });
+
+            mongrelkv_stored_page page;
+            page.tenant_id = "tenant-a";
+            page.format    = MONGRELKV_FORMAT_MHSP;
+            page.blob      = std::vector<uint8_t>(blob);
+            page.sha256    = mongrelkv_sha256_hex(blob.data(), blob.size());
+            page.crc32     = mongrelkv_crc32(blob.data(), blob.size());
+            page.crc32_hex = mongrelkv_crc32_hex(page.crc32);
+
+            mongrelkv_hydrated_cache hcache(4u * 1024u * 1024u, 4u);
+            mongrelkv_inject_options opts;
+            opts.tenant_id          = "tenant-a";
+            opts.expected_sha256    = page.sha256;
+            opts.has_expected_crc32 = true;
+            opts.expected_crc32     = page.crc32;
+
+            // 4a. Cold MHSP injection populates hydrated cache (including last_h_nextn) and returns exact vector.
+            mongrelkv_inject_stats st_cold;
+            std::vector<float> nextn_cold;
+            std::string ierr;
+            bool kv_full = false;
+            bool need_reload = false;
+            CHECK(mongrelkv_inject_page_into_memory(
+                    m.get(), nullptr, &hmem, /*seq_id=*/0, page, opts,
+                    &hcache, &st_cold, ierr, &kv_full, &need_reload, &nextn_cold), ierr.c_str());
+            CHECK(!st_cold.hydrated_cache_hit, "cold MHSP injection must report hydrated_cache_hit == false");
+            CHECK(nextn_cold.size() == inp.last_h_nextn_f32.size(),
+                  "cold MHSP injection must return full last_h_nextn vector");
+            for (size_t i = 0; i < inp.last_h_nextn_f32.size(); ++i) {
+                CHECK(std::fabs(nextn_cold[i] - inp.last_h_nextn_f32[i]) < 1e-7f,
+                      "cold MHSP injection returned mismatched last_h_nextn element");
+            }
+
+            // Verify hydrated cache captured both the snapshot and the last_h_nextn byte payload.
+            llama_memory_hydrated_snapshot * raw_snap = llama_memory_seq_capture_hydrated_snapshot(&hmem, 0, 0, 4u);
+            CHECK(raw_snap != nullptr, "capture hydrated hybrid snapshot for byte-accounting check");
+            const size_t snap_nb = llama_memory_hydrated_snapshot_nbytes(raw_snap);
+            llama_memory_hydrated_snapshot_free(raw_snap);
+            CHECK(hcache.entry_count() == 1u, "cold MHSP injection must insert 1 hydrated cache entry");
+            CHECK(hcache.total_bytes() == snap_nb + inp.last_h_nextn_f32.size() * sizeof(float),
+                  "hydrated cache accounting must equal snapshot bytes + last_h_nextn bytes");
+
+            // 4b. Warm reinjection on seq_id=1 hits hydrated cache and returns exact last_h_nextn.
+            mongrelkv_inject_stats st_warm;
+            std::vector<float> nextn_warm;
+            CHECK(mongrelkv_inject_page_into_memory(
+                    m.get(), nullptr, &hmem, /*seq_id=*/1, page, opts,
+                    &hcache, &st_warm, ierr, &kv_full, &need_reload, &nextn_warm), ierr.c_str());
+            CHECK(st_warm.hydrated_cache_hit && st_warm.dequant_ms == 0.0,
+                  "warm MHSP reinjection must hit hydrated cache with zero dequant");
+            CHECK(nextn_warm == nextn_cold,
+                  "warm hydrated reinjection must return bit-exact last_h_nextn");
+
+            // 4c. Warm metadata-only reinjection (empty blob) also hits hydrated cache and returns exact last_h_nextn.
+            mongrelkv_stored_page meta_page;
+            meta_page.tenant_id     = "tenant-a";
+            meta_page.format        = MONGRELKV_FORMAT_MHSP;
+            meta_page.metadata_only = true;
+            meta_page.sha256        = page.sha256;
+            meta_page.crc32         = page.crc32;
+            meta_page.crc32_hex     = page.crc32_hex;
+            mongrelkv_inject_stats st_meta;
+            std::vector<float> nextn_meta;
+            CHECK(mongrelkv_inject_page_into_memory(
+                    m.get(), nullptr, &hmem, /*seq_id=*/1, meta_page, opts,
+                    &hcache, &st_meta, ierr, &kv_full, &need_reload, &nextn_meta), ierr.c_str());
+            CHECK(st_meta.hydrated_cache_hit && !need_reload,
+                  "metadata-only warm reinjection must hit hydrated cache");
+            CHECK(nextn_meta == nextn_cold,
+                  "metadata-only warm reinjection must return bit-exact last_h_nextn");
+
+            // 4d. Cross-tenant metadata-only injection must miss fail-closed and return empty last_h_nextn.
+            mongrelkv_inject_options other_opts = opts;
+            other_opts.tenant_id = "tenant-b";
+            meta_page.tenant_id  = "tenant-b";
+            std::vector<float> nextn_other = { 99.0f };
+            CHECK(!mongrelkv_inject_page_into_memory(
+                    m.get(), nullptr, &hmem, /*seq_id=*/1, meta_page, other_opts,
+                    &hcache, &st_meta, ierr, &kv_full, &need_reload, &nextn_other),
+                  "cross-tenant metadata-only injection must miss");
+            CHECK(need_reload && nextn_other.empty(),
+                  "cross-tenant miss must request blob reload and clear out_last_h_nextn");
+        }
+
+        // Non-finite last_h_nextn must fail closed on encode.
+        inp.last_h_nextn_f32[7] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<uint8_t> bad_blob;
+        std::string bad_err;
+        CHECK(!mongrelkv_mhsp_encode(inp, bad_blob, bad_err),
+              "MHSP encode must reject NaN last_h_nextn fail-closed");
+    }
+
+    // 5. Retry-path n_batch halving & sub-batch view classification / index shifting regression tests.
+    {
+        const std::vector<int32_t> grp_before = { 0, 1, 2, 3 };
+        const std::vector<int32_t> grp_after  = { 4, 5, 6, 7 };
+        const std::vector<int32_t> grp_across = { 2, 3, 4, 5 };
+        const std::vector<int32_t> grp_future = { 8, 9, 10 };
+
+        // Halving [0, 8) -> boundary 4: groups strictly before or after are safe; crossing group is blocked.
+        CHECK(!server_spec_retry_would_split_group(grp_before, /*off=*/0, /*cur_view=*/8),
+              "group [0, 3] entirely before boundary 4 must NOT be flagged as split");
+        CHECK(!server_spec_retry_would_split_group(grp_after, /*off=*/0, /*cur_view=*/8),
+              "group [4, 7] entirely after boundary 4 must NOT be flagged as split");
+        CHECK(server_spec_retry_would_split_group(grp_across, /*off=*/0, /*cur_view=*/8),
+              "group [2, 5] crossing boundary 4 MUST be flagged as split");
+        CHECK(!server_spec_retry_would_split_group(grp_future, /*off=*/0, /*cur_view=*/8),
+              "group [8, 10] outside failing view [0, 8) must NOT be flagged as split");
+        CHECK(server_spec_retry_would_split_group(grp_before, /*off=*/0, /*cur_view=*/4),
+              "halving [0, 4) -> boundary 2 splits group [0, 3]");
+        CHECK(server_spec_retry_would_split_group(std::vector<int32_t>{ 0 }, /*off=*/0, /*cur_view=*/1),
+              "cur_view == 1 cannot halve further");
+
+        // Sub-batch view classification & preservation across two consecutive views [0, 4) and [4, 8).
+        CHECK(server_spec_classify_view(grp_before, 0, 4) == SERVER_SPEC_VIEW_INSIDE,
+              "grp_before must be INSIDE view [0, 4)");
+        CHECK(server_spec_classify_view(grp_after, 0, 4) == SERVER_SPEC_VIEW_DEFER,
+              "grp_after must be DEFERRED during view [0, 4)");
+        CHECK(server_spec_classify_view(grp_across, 0, 4) == SERVER_SPEC_VIEW_SPLIT,
+              "grp_across must be classified as SPLIT on view [0, 4)");
+        CHECK(server_spec_classify_view(grp_before, 4, 4) == SERVER_SPEC_VIEW_STALE,
+              "unconsumed grp_before on view [4, 8) must be classified as STALE");
+        CHECK(server_spec_classify_view(grp_after, 4, 4) == SERVER_SPEC_VIEW_INSIDE,
+              "preserved grp_after must be INSIDE view [4, 8)");
+
+        std::vector<int32_t> view1 = grp_before;
+        server_spec_to_view_relative(view1, /*off=*/0);
+        CHECK((view1 == std::vector<int32_t>{ 0, 1, 2, 3 }), "view1 relative indices");
+
+        std::vector<int32_t> view2 = grp_after;
+        server_spec_to_view_relative(view2, /*off=*/4);
+        CHECK((view2 == std::vector<int32_t>{ 0, 1, 2, 3 }), "view2 relative indices shifted by off=4");
+    }
+
+    // 6. Starvation-free round-robin generation admission under tight n_batch and mixed compatibility.
+    {
+        size_t rr_cursor = 0;
+        const std::vector<int32_t> base = { 1, 1, 1, 1 };
+        std::vector<int> counts(4, 0);
+        auto always_true = [](size_t, size_t) { return true; };
+
+        for (int iter = 0; iter < 6; ++iter) {
+            int32_t reserved = 0;
+            auto got = server_sched_admit_generating(4, rr_cursor, /*gen_batch_cap=*/2, base, always_true, reserved);
+            CHECK(got.size() == 2u && reserved == 2, "tight n_batch=2 admits 2 slots per iteration");
+            for (size_t idx : got) {
+                counts[idx]++;
+            }
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            CHECK(counts[i] == 3, "every generating slot must make equal progress without starvation");
+        }
+
+        // Non-divisor cap=3 across 4 slots: every slot admitted 3 times in 4 iterations.
+        rr_cursor = 0;
+        counts.assign(4, 0);
+        for (int iter = 0; iter < 4; ++iter) {
+            int32_t reserved = 0;
+            auto got = server_sched_admit_generating(4, rr_cursor, /*gen_batch_cap=*/3, base, always_true, reserved);
+            CHECK(got.size() == 3u && reserved == 3, "n_batch=3 admits 3 slots per iteration");
+            for (size_t idx : got) {
+                counts[idx]++;
+            }
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            CHECK(counts[i] == 3, "non-divisor cap=3 rotates fairly across all 4 slots");
+        }
+
+        // Mixed-compatibility slots (e.g. different LoRA groups or prepared audio vs token slots):
+        // incompatible ready slots must rotate cursor so no group starves even when capacity is ample.
+        rr_cursor = 0;
+        counts.assign(4, 0);
+        const std::vector<int> lora_group = { 0, 1, 0, 1 };
+        auto same_group = [&](size_t a, size_t b) { return lora_group[a] == lora_group[b]; };
+        for (int iter = 0; iter < 4; ++iter) {
+            int32_t reserved = 0;
+            auto got = server_sched_admit_generating(4, rr_cursor, /*gen_batch_cap=*/16, base, same_group, reserved);
+            CHECK(got.size() == 2u && reserved == 2, "mixed-compatibility batch admits one compatible group");
+            for (size_t idx : got) {
+                counts[idx]++;
+            }
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            CHECK(counts[i] == 2, "mixed-compatibility generating slots must rotate without starving");
+        }
+
+        // Oversized first slot (e.g. audio prefix rows exceeding gen_batch_cap) must never be admitted;
+        // it is reported in out_oversized while remaining valid slots proceed cleanly.
+        rr_cursor = 0;
+        const std::vector<int32_t> oversized_base = { 48, 1, 2 };
+        std::vector<size_t> oversized_out;
+        int32_t reserved = 0;
+        auto got = server_sched_admit_generating(3, rr_cursor, /*gen_batch_cap=*/16, oversized_base, always_true, reserved, &oversized_out);
+        CHECK((oversized_out == std::vector<size_t>{ 0 }), "oversized first slot must be reported in out_oversized");
+        CHECK((got == std::vector<size_t>{ 1, 2 }) && reserved == 3, "valid slots must still be admitted around oversized slot");
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -4649,11 +5114,12 @@ int main(int argc, char ** argv) {
     test_mhsp_inplace_gdn_permute_and_parallel_encode_parity();
     test_slicing8_crc32_and_parallel_encode_v2_parity();
     test_direct_confined_file_read_and_byte_buf();
+    test_mtp_speculative_gating_and_nextn_carryover();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (25/25 test suites)\n");
+    std::printf("test-mongrelkv PASSED (26/26 test suites)\n");
     return 0;
 }
