@@ -247,8 +247,7 @@ bool parallel_for_tasks(size_t n_tasks, size_t n_threads, Fn && fn, std::string 
 }
 
 // ---------------------------------------------------------------------------
-// Hardware-accelerated incremental SHA-256 (x86_64 SHA-NI / ARM64 SHA2 / scalar)
-// + AVX2/F16C kernels
+// Hardware-accelerated incremental SHA-256 (x86_64 SHA-NI / ARM64 SHA2 / scalar) + AVX2/F16C kernels
 // ---------------------------------------------------------------------------
 
 static constexpr uint32_t k_sha256_round_k[64] = {
@@ -3708,6 +3707,20 @@ bool mongrelkv_gdn_permute_conv_v_channels(
     return true;
 }
 
+static std::string mongrelkv_format_blob_cap_hint(size_t required_bytes) {
+    if (required_bytes > MONGRELKV_HARD_MAX_BLOB_BYTES) {
+        return " (exceeds hard maximum " + std::to_string(MONGRELKV_HARD_MAX_BLOB_BYTES) + " bytes)";
+    }
+    return " (set LLAMA_MONGRELKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to at least " + std::to_string(required_bytes) + ")";
+}
+
+static std::string mongrelkv_format_decoded_cap_hint(size_t required_bytes) {
+    if (required_bytes > MONGRELKV_HARD_MAX_DECODED_BYTES) {
+        return " (exceeds hard maximum " + std::to_string(MONGRELKV_HARD_MAX_DECODED_BYTES) + " bytes)";
+    }
+    return " (set LLAMA_MONGRELKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to at least " + std::to_string(required_bytes) + ")";
+}
+
 bool mongrelkv_parse(
         const uint8_t * data,
         size_t len,
@@ -3721,7 +3734,7 @@ bool mongrelkv_parse(
         return false;
     }
     if (len > max_blob) {
-        err = "MongrelKV blob exceeds maximum blob size limit";
+        err = "MongrelKV blob size " + std::to_string(len) + " exceeds maximum blob size limit " + std::to_string(max_blob) + mongrelkv_format_blob_cap_hint(len);
         return false;
     }
     if (len < MONGRELKV_HEADER_BYTES) {
@@ -3807,11 +3820,24 @@ bool mongrelkv_parse(
     size_t pos = MONGRELKV_HEADER_BYTES;
     const size_t desc_sz = is_v2 ? MONGRELKV_V2_DESC_BYTES : MONGRELKV_V1_DESC_BYTES;
     size_t expanded_fp32_bytes = 0;
+    bool decoded_exceeded = false;
+    bool decoded_overflow = false;
+    auto format_decoded_budget_err = [&](bool full_page) -> std::string {
+        if (decoded_overflow || !full_page) {
+            return "MongrelKV expanded FP32 KV size exceeds decoded memory budget " + std::to_string(max_decoded) + " bytes";
+        }
+        return "MongrelKV expanded FP32 KV size " + std::to_string(expanded_fp32_bytes) + " exceeds decoded memory budget " + std::to_string(max_decoded) + " bytes" + mongrelkv_format_decoded_cap_hint(expanded_fp32_bytes);
+    };
     uint16_t prev_layer_id = 0;
 
     for (size_t i = 0; i < exp_n_layers; ++i) {
         size_t desc_end = 0;
         if (add_overflow(pos, desc_sz, desc_end) || desc_end > len) {
+            if (decoded_exceeded) {
+                out = {};
+                err = format_decoded_budget_err(false);
+                return false;
+            }
             err = "MongrelKV truncated layer descriptor at index " + std::to_string(i);
             return false;
         }
@@ -3888,17 +3914,23 @@ bool mongrelkv_parse(
         size_t layer_fp32_bytes = 0;
         const uint64_t planes = is_mla ? 1u : 2u;
         if (!checked_byte_len({n_tokens, n_kv_heads, head_dim, planes * sizeof(float)},
-                              max_decoded, layer_fp32_bytes) ||
-            add_overflow(expanded_fp32_bytes, layer_fp32_bytes, expanded_fp32_bytes) ||
-            expanded_fp32_bytes > max_decoded) {
-            err = "MongrelKV expanded FP32 KV size exceeds decoded memory budget";
-            return false;
+                              std::numeric_limits<size_t>::max(), layer_fp32_bytes) ||
+            add_overflow(expanded_fp32_bytes, layer_fp32_bytes, expanded_fp32_bytes)) {
+            decoded_overflow = true;
+            decoded_exceeded = true;
+        } else if (expanded_fp32_bytes > max_decoded) {
+            decoded_exceeded = true;
         }
 
         pos = desc_end;
         size_t p_end = 0;
 
         if (add_overflow(pos, k_len, p_end) || p_end > len) {
+            if (decoded_exceeded) {
+                out = {};
+                err = format_decoded_budget_err(false);
+                return false;
+            }
             err = "MongrelKV layer " + std::to_string(layer_id) + " truncated k_data";
             return false;
         }
@@ -3906,6 +3938,11 @@ bool mongrelkv_parse(
         pos = p_end;
 
         if (add_overflow(pos, v_len, p_end) || p_end > len) {
+            if (decoded_exceeded) {
+                out = {};
+                err = format_decoded_budget_err(false);
+                return false;
+            }
             err = "MongrelKV layer " + std::to_string(layer_id) + " truncated v_data";
             return false;
         }
@@ -3913,6 +3950,11 @@ bool mongrelkv_parse(
         pos = p_end;
 
         if (add_overflow(pos, ks_len, p_end) || p_end > len) {
+            if (decoded_exceeded) {
+                out = {};
+                err = format_decoded_budget_err(false);
+                return false;
+            }
             err = "MongrelKV layer " + std::to_string(layer_id) + " truncated k_scales";
             return false;
         }
@@ -3920,6 +3962,11 @@ bool mongrelkv_parse(
         pos = p_end;
 
         if (add_overflow(pos, vs_len, p_end) || p_end > len) {
+            if (decoded_exceeded) {
+                out = {};
+                err = format_decoded_budget_err(false);
+                return false;
+            }
             err = "MongrelKV layer " + std::to_string(layer_id) + " truncated v_scales";
             return false;
         }
@@ -3940,6 +3987,12 @@ bool mongrelkv_parse(
         lv.k_scales_len = ks_len;
         lv.v_scales_f16 = vs_ptr;
         lv.v_scales_len = vs_len;
+    }
+
+    if (decoded_exceeded) {
+        out = {};
+        err = format_decoded_budget_err(true);
+        return false;
     }
 
     if (pos != len) {
@@ -6008,6 +6061,7 @@ static bool encode_v2_impl(
 
     size_t total_wire_bytes = MONGRELKV_HEADER_BYTES;
     size_t total_decoded_bytes = 0;
+    bool decoded_overflow = false;
     size_t total_work = 0;
     std::vector<v2_layer_layout> layouts(exp_n_layers);
     for (size_t i = 0; i < exp_n_layers; ++i) {
@@ -6055,17 +6109,11 @@ static bool encode_v2_impl(
             err = "MongrelKV v2 encoded blob size overflow";
             return false;
         }
-        if (total_wire_bytes > max_blob) {
-            err = "MongrelKV v2 encoded blob exceeds maximum blob size limit";
-            return false;
-        }
         size_t layer_fp32_bytes = 0;
         if (!checked_byte_len({n_tokens, n_kv_heads, inp.head_dim, static_cast<uint64_t>(planes) * sizeof(float)},
-                              max_decoded, layer_fp32_bytes) ||
-            add_overflow(total_decoded_bytes, layer_fp32_bytes, total_decoded_bytes) ||
-            total_decoded_bytes > max_decoded) {
-            err = "MongrelKV v2 expanded FP32 KV size exceeds decoded memory budget";
-            return false;
+                              std::numeric_limits<size_t>::max(), layer_fp32_bytes) ||
+            add_overflow(total_decoded_bytes, layer_fp32_bytes, total_decoded_bytes)) {
+            decoded_overflow = true;
         }
 
         auto & ly        = layouts[i];
@@ -6084,6 +6132,19 @@ static bool encode_v2_impl(
         if (mul_overflow(elems, planes, layer_work) || add_overflow(total_work, layer_work, total_work)) {
             total_work = std::numeric_limits<size_t>::max();
         }
+    }
+
+    if (total_wire_bytes > max_blob) {
+        err = "MongrelKV v2 encoded blob size " + std::to_string(total_wire_bytes) + " exceeds maximum blob size limit " + std::to_string(max_blob) + mongrelkv_format_blob_cap_hint(total_wire_bytes);
+        return false;
+    }
+    if (decoded_overflow) {
+        err = "MongrelKV v2 expanded FP32 KV size exceeds decoded memory budget " + std::to_string(max_decoded) + " bytes";
+        return false;
+    }
+    if (total_decoded_bytes > max_decoded) {
+        err = "MongrelKV v2 expanded FP32 KV size " + std::to_string(total_decoded_bytes) + " exceeds decoded memory budget " + std::to_string(max_decoded) + " bytes" + mongrelkv_format_decoded_cap_hint(total_decoded_bytes);
+        return false;
     }
 
     uint8_t * base = out_target.allocate(out_target.ctx, total_wire_bytes, max_blob, err);
@@ -6435,8 +6496,9 @@ static bool validate_mkkv_for_model(
         }
     }
     const size_t dec_bytes = mongrelkv_decoded_bytes(parsed);
-    if (dec_bytes > mongrelkv_max_decoded_bytes()) {
-        err = "MongrelKV decoded F32 working size exceeds maximum decoded memory budget";
+    const size_t max_dec_bytes = mongrelkv_max_decoded_bytes();
+    if (dec_bytes > max_dec_bytes) {
+        err = "MongrelKV decoded F32 working size " + std::to_string(dec_bytes) + " exceeds maximum decoded memory budget " + std::to_string(max_dec_bytes) + mongrelkv_format_decoded_cap_hint(dec_bytes);
         return false;
     }
     out_summary.format        = MONGRELKV_FORMAT_MKKV;
@@ -6518,8 +6580,9 @@ static bool parse_blob_into_bundle(
             return false;
         }
         const size_t dec_bytes = mongrelkv_decoded_bytes(out_bundle.mkkv);
-        if (dec_bytes > mongrelkv_max_decoded_bytes()) {
-            err = "MongrelKV decoded F32 working size exceeds maximum decoded memory budget";
+        const size_t max_dec_bytes = mongrelkv_max_decoded_bytes();
+        if (dec_bytes > max_dec_bytes) {
+            err = "MongrelKV decoded F32 working size " + std::to_string(dec_bytes) + " exceeds maximum decoded memory budget " + std::to_string(max_dec_bytes) + mongrelkv_format_decoded_cap_hint(dec_bytes);
             return false;
         }
         out_summary.scope_id      = out_bundle.mkkv.scope_id;
@@ -7600,8 +7663,7 @@ struct io_blob_pool_registry {
         }
         if (old_pool) {
             old_pool->clear();
-            // `old_pool` is destroyed here outside `mu`; any outstanding weak_ptrs
-            // immediately expire and cannot repopulate the pool.
+            // `old_pool` is destroyed here outside `mu`; any outstanding weak_ptrs immediately expire and cannot repopulate the pool.
         }
     }
 };
@@ -7618,9 +7680,7 @@ struct computed_blob_digests {
     uint32_t    crc32    = 0u;
 };
 
-// Pipelined incremental SHA-256 + slicing-by-8 CRC32 overlapping bounded chunk reads directly
-// over the immutable destination buffer address. Always joins workers on scope exit BEFORE
-// caller's fail_discard_guard can release backing memory.
+// Pipelined incremental SHA-256 + slicing-by-8 CRC32 overlapping bounded chunk reads directly over the immutable destination buffer address. Always joins workers on scope exit BEFORE caller's fail_discard_guard can release backing memory.
 struct read_digest_pipeline {
     static constexpr size_t k_pipe_chunk_bytes = 4u * 1024u * 1024u;
 
@@ -8419,9 +8479,7 @@ struct capture_f32_pool_state {
     bool                                              retired     = false;
 
     static size_t budget_bytes() noexcept {
-        // Conservative default cap (4 GiB on 64-bit, 256 MiB on 32-bit) keeps idle retention bounded
-        // by active decoded limits while covering 2.26 GiB Qwen3 8K workspaces; explicit env/override
-        // can raise up to MONGRELKV_HARD_MAX_DECODED_BYTES (8 GiB on 64-bit / 256 MiB on 32-bit).
+        // Conservative default cap (4 GiB on 64-bit, 256 MiB on 32-bit) keeps idle retention bounded by active decoded limits while covering 2.26 GiB Qwen3 8K workspaces; explicit env/override can raise up to MONGRELKV_HARD_MAX_DECODED_BYTES (8 GiB on 64-bit / 256 MiB on 32-bit).
         const size_t default_cap = (sizeof(size_t) >= 8)
                 ? static_cast<size_t>(4096ULL * 1024ULL * 1024ULL)
                 : static_cast<size_t>(256u * 1024u * 1024u);
@@ -9970,8 +10028,7 @@ size_t mongrelkv_estimate_min_hydrated_snapshot_bytes(
         }
     }
 
-    // Recurrent tensors in llama_memory_recurrent only allow !ggml_needs_scale roundtrip-capable types;
-    // min_roundtrip_tensor_bytes() computes the exact mathematical minimum across all valid GGML dtypes.
+    // Recurrent tensors in llama_memory_recurrent only allow !ggml_needs_scale roundtrip-capable types; min_roundtrip_tensor_bytes() computes the exact mathematical minimum across all valid GGML dtypes.
     if (recr_views && n_recr_views > 0u && llama_memory_supports_hybrid_state(mem)) {
         for (size_t i = 0u; i < n_recr_views; ++i) {
             const auto & rv = recr_views[i];
@@ -10025,8 +10082,7 @@ bool mongrelkv_try_cache_hydrated_snapshot(
         }
         return false;
     }
-    // Pre-check byte cap, entry cap, generation validity, and existing residency BEFORE
-    // allocating snapshot buffers and copying hundreds of MiB out of live KV/hybrid memory.
+    // Pre-check byte cap, entry cap, generation validity, and existing residency BEFORE allocating snapshot buffers and copying hundreds of MiB out of live KV/hybrid memory.
     if (!hydrated_cache->can_admit(hyd_key, min_total_nb)) {
         if (out_skipped_before_capture) {
             *out_skipped_before_capture = true;
@@ -10279,8 +10335,9 @@ static bool mongrelkv_inject_impl(
             return false;
         }
         const size_t decoded_bytes = mongrelkv_decoded_bytes(parsed);
-        if (decoded_bytes > mongrelkv_max_decoded_bytes()) {
-            err = "MongrelKV decoded F32 working size exceeds maximum decoded memory budget";
+        const size_t max_decoded_bytes = mongrelkv_max_decoded_bytes();
+        if (decoded_bytes > max_decoded_bytes) {
+            err = "MongrelKV decoded F32 working size " + std::to_string(decoded_bytes) + " exceeds maximum decoded memory budget " + std::to_string(max_decoded_bytes) + mongrelkv_format_decoded_cap_hint(decoded_bytes);
             return false;
         }
 
@@ -11485,8 +11542,12 @@ static bool mongrelkv_extract_from_memory_impl(
         const size_t max_decoded = mongrelkv_max_decoded_bytes();
         size_t total_decoded_bytes = 0;
         if (!checked_byte_len({n_extract, n_tokens, n_kv_heads, head_dim, planes * sizeof(float)},
-                              max_decoded, total_decoded_bytes)) {
-            err = "MKKV extraction expanded FP32 KV size exceeds decoded memory budget";
+                              std::numeric_limits<size_t>::max(), total_decoded_bytes)) {
+            err = "MKKV extraction expanded FP32 KV size exceeds decoded memory budget " + std::to_string(max_decoded) + " bytes";
+            return false;
+        }
+        if (total_decoded_bytes > max_decoded) {
+            err = "MKKV extraction expanded FP32 KV size " + std::to_string(total_decoded_bytes) + " exceeds decoded memory budget " + std::to_string(max_decoded) + " bytes" + mongrelkv_format_decoded_cap_hint(total_decoded_bytes);
             return false;
         }
 
